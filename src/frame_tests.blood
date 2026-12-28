@@ -5,6 +5,13 @@ namespace voidlance
 // transitions, save/load round-trip + rejections, entity/event buffers and
 // end-to-end determinism through `frame_step`.
 
+priv fn drain_frame_events(h: u64) {
+    let v: Vec<u8> = Vec.filled<u8>(4 + MAX_EVENTS.to_u64() * 12, 0u8)
+    let n = 4 + MAX_EVENTS.to_u64() * 12
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, n)
+    let _ = frame_events(h, mut buf)
+}
+
 priv fn le16(b: [u8], at: u64) -> u16 {
     b[at].to_u16() | (b[at + 1].to_u16() << 8)
 }
@@ -23,6 +30,12 @@ priv fn le64(b: [u8], at: u64) -> u64 {
 
 priv fn lei16(b: [u8], at: u64) -> i32 { le16(b, at).to_i16().to_i32() }
 priv fn lei32(b: [u8], at: u64) -> i32 { le32(b, at).to_i32() }
+
+priv fn aim_b(dx: i32, dy: i32) -> u32 {
+    let ax: u16 = clamp_i16(dx).to_u16()
+    let ay: u16 = clamp_i16(dy).to_u16()
+    ax.to_u32() | (ay.to_u32() << 16)
+}
 
 priv fn snapshot_vec(s: State) -> Vec<u8> {
     let v: Vec<u8> = Vec.filled<u8>(SNAPSHOT_BYTES, 0u8)
@@ -1113,6 +1126,118 @@ test "frame: entity records and buffer sizing" {
     let _ = events_vec(h)
     assert le32(events_vec(h), 0) == 0u32
     assert frame_close(h) == 1u32
+}
+
+test "frame: analog move (CMD_INPUT bit24) and aim-relative thrust" {
+    assert BTN_ANALOG == 0x01000000u32 && MOVE_X_SHIFT == 8u32 && MOVE_Y_SHIFT == 16u32
+
+    // --- basic analog +x, negative i8 bytes, diagonal, dir-bit override ---
+    let h = frame_open()
+    assert frame_step(h, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32   // anchor
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 101u32) == 1u32
+    drain_frame_events(h)
+    // (127, 0) -> full speed +x: 880 sub-units = 55 in 1/16 px.
+    assert frame_step(h, 1016u64, CMD_INPUT, BTN_ANALOG | (127u32 << MOVE_X_SHIFT), 0u32) == 1u32
+    let sn = read_frame(h)
+    assert lei32(sn, 128) == 12855 && lei32(sn, 132) == 7200
+    assert frame_step(h, 1032u64, CMD_INPUT, BTN_ANALOG | (127u32 << MOVE_X_SHIFT), 0u32) == 1u32
+    // (-100, -100): sign-extended i8 -> Q10 (-726,-726) -> (-624,-624) sub.
+    assert frame_step(h, 1048u64, CMD_INPUT, BTN_ANALOG | (156u32 << MOVE_X_SHIFT) | (156u32 << MOVE_Y_SHIFT), 0u32) == 1u32
+    let sn2 = read_frame(h)
+    assert lei32(sn2, 128) == 12871 && lei32(sn2, 132) == 7161
+    // Analog present ignores dir bits 0..3 (right+down pressed, vector is +x).
+    assert frame_step(h, 1064u64, CMD_INPUT, BTN_ANALOG | (127u32 << MOVE_X_SHIFT) | BTN_RIGHT | BTN_DOWN, 0u32) == 1u32
+    let sn3 = read_frame(h)
+    assert lei32(sn3, 128) == 12926 && lei32(sn3, 132) == 7161
+    // Zero analog vector with the flag set: dir bits ignored, no movement.
+    assert frame_step(h, 1080u64, CMD_INPUT, BTN_ANALOG | BTN_RIGHT | BTN_UP, 0u32) == 1u32
+    let sn4 = read_frame(h)
+    assert lei32(sn4, 128) == 12926 && lei32(sn4, 132) == 7161
+    // Bit24 clear: bytes 8..23 are ignored; 4-bit dir behaviour unchanged.
+    assert frame_step(h, 1096u64, CMD_INPUT, (127u32 << MOVE_X_SHIFT) | (127u32 << MOVE_Y_SHIFT), 0u32) == 1u32
+    let sn5 = read_frame(h)
+    assert lei32(sn5, 128) == 12926 && lei32(sn5, 132) == 7161
+    assert frame_step(h, 1112u64, CMD_INPUT, BTN_LEFT, 0u32) == 1u32
+    let sn6 = read_frame(h)
+    assert lei32(sn6, 128) == 12871 && lei32(sn6, 132) == 7161
+    assert frame_close(h) == 1u32
+
+    // --- latched analog bits across the 4 ticks of one INPUT call ---
+    let h2 = frame_open()
+    assert frame_step(h2, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(h2, 1000u64, CMD_START, 0u32, 7u32) == 1u32
+    // +64 ms = 4 ticks; analog (0, -127) = byte 129 at bits 16..23.
+    assert frame_step(h2, 1064u64, CMD_INPUT, BTN_ANALOG | (129u32 << MOVE_Y_SHIFT), 0u32) == 1u32
+    let sn7 = read_frame(h2)
+    assert le64(sn7, 16) == 64u64
+    assert lei32(sn7, 128) == 12800 && lei32(sn7, 132) == 7200 - 220
+    assert frame_close(h2) == 1u32
+
+    // --- dash follows the analog vector, not the aim ---
+    let h3 = frame_open()
+    assert frame_step(h3, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(h3, 1000u64, CMD_START, 0u32, 11u32) == 1u32
+    drain_frame_events(h3)
+    // Aim right (b = pack(100, 0)); analog (0, -127) + dash -> dashes up.
+    assert frame_step(h3, 1064u64, CMD_INPUT, BTN_ANALOG | (129u32 << MOVE_Y_SHIFT) | BTN_DASH, aim_b(100, 0)) == 1u32
+    let sn8 = read_frame(h3)
+    assert lei32(sn8, 128) == 12800 && lei32(sn8, 132) == 7200 - 660
+    assert le32(sn8, 152) == 2200 - 3 * 16 && le32(sn8, 160) == 260 - 3 * 16
+    assert le32(sn8, 272) == 0u32
+    let evv: Vec<u8> = Vec.filled<u8>(4 + MAX_EVENTS.to_u64() * 12, 0u8)
+    let evn = 4 + MAX_EVENTS.to_u64() * 12
+    let evbuf: [u8] = Vec.slice_mut<u8>(mut evv, 0, evn)
+    let got = frame_events(h3, mut evbuf)
+    assert got >= 4
+    let cnt = le32(evv, 0)
+    let dash_cnt: u32 = 0
+    for i in 0..cnt.to_u64() {
+        if ev_type(evv, i) == EV_DASH {
+            dash_cnt += 1
+            assert ev_x(evv, i) == 12800 && ev_y(evv, i) == 7200
+        }
+    }
+    assert dash_cnt == 1
+    assert frame_close(h3) == 1u32
+
+    // --- aim-relative thrust: W (forward) moves along the fixed aim ---
+    // Aim fixed +y: a world analog vector derived by rotating W into the aim
+    // frame is (0, +127) and moves the player toward +y (toward aim).
+    let h4 = frame_open()
+    assert frame_step(h4, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(h4, 1000u64, CMD_START, 0u32, 13u32) == 1u32
+    let w_y = aim_relative_a(0, 100, 0, -127, false)
+    assert ((w_y >> 8) & 0xFF) == 0u32 && ((w_y >> 16) & 0xFF) == 127u32 && (w_y & BTN_ANALOG) != 0u32
+    assert frame_step(h4, 1016u64, CMD_INPUT, w_y, aim_b(0, 100)) == 1u32
+    let sn9 = read_frame(h4)
+    assert lei32(sn9, 128) == 12800 && lei32(sn9, 132) == 7200 + 55
+    // Second tick, W held, aim kept (b = 0): keeps moving toward +y.
+    assert frame_step(h4, 1032u64, CMD_INPUT, w_y, 0u32) == 1u32
+    let sn10 = read_frame(h4)
+    assert lei32(sn10, 128) == 12800 && lei32(sn10, 132) == 7200 + 110
+    assert frame_close(h4) == 1u32
+
+    // Aim fixed +x: W maps to (127, 0) and moves toward +x; D (strafe) maps
+    // to (0, 127); S (backpedal) maps to (-127, 0) = byte 129.
+    let h5 = frame_open()
+    assert frame_step(h5, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(h5, 1000u64, CMD_START, 0u32, 17u32) == 1u32
+    let w_x = aim_relative_a(100, 0, 0, -127, false)
+    assert ((w_x >> 8) & 0xFF) == 127u32 && ((w_x >> 16) & 0xFF) == 0u32
+    assert frame_step(h5, 1016u64, CMD_INPUT, w_x, aim_b(100, 0)) == 1u32
+    let sn11 = read_frame(h5)
+    assert lei32(sn11, 128) == 12855 && lei32(sn11, 132) == 7200
+    let d_x = aim_relative_a(100, 0, 127, 0, false)
+    assert ((d_x >> 8) & 0xFF) == 0u32 && ((d_x >> 16) & 0xFF) == 127u32
+    assert frame_step(h5, 1032u64, CMD_INPUT, d_x, 0u32) == 1u32
+    let sn12 = read_frame(h5)
+    assert lei32(sn12, 128) == 12855 && lei32(sn12, 132) == 7200 + 55
+    let s_x = aim_relative_a(100, 0, 0, 127, false)
+    assert ((s_x >> 8) & 0xFF) == 129u32 && ((s_x >> 16) & 0xFF) == 0u32
+    assert frame_step(h5, 1048u64, CMD_INPUT, s_x, 0u32) == 1u32
+    let sn13 = read_frame(h5)
+    assert lei32(sn13, 128) == 12800 && lei32(sn13, 132) == 7200 + 55
+    assert frame_close(h5) == 1u32
 }
 
 test "frame: events drain, sizing and types across a full run" {

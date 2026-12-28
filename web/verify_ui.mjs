@@ -315,7 +315,75 @@ async function aimNearest(page) {
   return pt
 }
 
-// Walk the ship onto the nearest xp orb (so pickup + xp gain happen for sure).
+// Wait until a player bullet (kind 1) is flying with vx > 1 (sign +1) or
+// vx < -1 (sign -1); settles a level-up overlay if one opens meanwhile.
+async function waitBulletVx(page, sign, timeoutMs = 3000) {
+  const t0 = Date.now()
+  while (Date.now() - t0 < timeoutMs) {
+    const r = await page.evaluate((sg) => {
+      const st = window.VoidLanceAdapter.read()
+      if (!st) return { mode: -1 }
+      if (st.mode !== 1) return { mode: st.mode }
+      const es = window.VoidLanceAdapter.entities().list
+      return { mode: 1, hit: es.some((e) => e.kind === 1 && (sg > 0 ? e.vx > 1 : e.vx < -1)) }
+    }, sign)
+    if (r.hit) return Date.now() - t0
+    if (r.mode === 2) { await page.keyboard.press('1'); await sleep(90) }
+    else await sleep(40)
+  }
+  return -1
+}
+
+// Wait until the dash is off cooldown in a live run (settles level-ups).
+async function waitDashReady(page, timeoutMs = 4500) {
+  const t0 = Date.now()
+  while (Date.now() - t0 < timeoutMs) {
+    const r = await page.evaluate(() => {
+      const st = window.VoidLanceAdapter.read()
+      return { mode: st ? st.mode : -1, cd: st ? st.player.dashCdMs : -1 }
+    })
+    if (r.mode === 2) { await page.keyboard.press('1'); await sleep(100) }
+    else if (r.mode === 1 && r.cd === 0) return Date.now() - t0
+    else if (r.mode !== 1) return -1
+    else await sleep(40)
+  }
+  return -1
+}
+
+// Put the mouse on the canvas along a world-space direction from the ship, so
+// the aim vector game.js derives equals that direction.
+async function pointAt(page, dx, dy, maxDist = 220) {
+  const pt = await page.evaluate(([dx, dy, maxDist]) => {
+    const st = window.VoidLanceAdapter.read()
+    const r = document.getElementById('game-canvas').getBoundingClientRect()
+    const camX = Math.min(320, Math.max(0, st.player.x - 640))
+    const camY = Math.min(180, Math.max(0, st.player.y - 360))
+    const sx = st.player.x - camX
+    const sy = st.player.y - camY
+    const len = Math.hypot(dx, dy) || 1
+    const ux = dx / len, uy = dy / len
+    let t = maxDist
+    while (t > 8 && !(sx + ux * t >= 4 && sx + ux * t <= 1276 && sy + uy * t >= 4 && sy + uy * t <= 716)) t -= 8
+    return { x: r.left + (sx + ux * t) * r.width / 1280, y: r.top + (sy + uy * t) * r.height / 720, t }
+  }, [dx, dy, maxDist])
+  await page.mouse.move(pt.x, pt.y)
+  await sleep(80)
+  return pt
+}
+
+// If a level-up overlay opened (mode 2 pauses the sim), take the first offer.
+async function settleLevelup(page) {
+  for (let i = 0; i < 6; i++) {
+    const st = await snapOf(page)
+    if (st.mode !== 2) return st.mode
+    await page.keyboard.press('1')
+    await sleep(140)
+  }
+  return (await snapOf(page)).mode
+}
+
+// Walk the ship onto the nearest xp orb (pickup + xp gain for sure). WASD is
+// aim-relative thrust, so point the mouse at the orb and press W (forward).
 async function collectOrb(page, timeoutMs = 6000) {
   const t0 = Date.now()
   while (Date.now() - t0 < timeoutMs) {
@@ -334,18 +402,17 @@ async function collectOrb(page, timeoutMs = 6000) {
         if (d < bd) { bd = d; best = e }
       }
       if (!best) return { none: true }
-      return { dx: best.x - st.player.x, dy: best.y - st.player.y }
+      return { dx: best.x - st.player.x, dy: best.y - st.player.y, dist: Math.sqrt(bd) }
     })
     if (info.done) return true
     if (info.levelup) { await page.keyboard.press('1'); await sleep(90); continue }
     if (info.none) { await sleep(70); continue }
-    const keys = []
-    if (info.dx > 5) keys.push('d'); else if (info.dx < -5) keys.push('a')
-    if (info.dy > 5) keys.push('s'); else if (info.dy < -5) keys.push('w')
-    for (const k of keys) await page.keyboard.down(k)
-    await sleep(130)
-    for (const k of keys) await page.keyboard.up(k)
-    await sleep(25)
+    await pointAt(page, info.dx, info.dy, Math.min(200, Math.max(40, info.dist)))
+    const ms = info.dist > 90 ? 220 : info.dist > 40 ? 110 : 50
+    await page.keyboard.down('w')
+    await sleep(ms)
+    await page.keyboard.up('w')
+    await sleep(30)
   }
   return false
 }
@@ -574,37 +641,75 @@ try {
     // point the mouse right of the player: auto-fire produces bullets heading right
     await page.mouse.move(840, 360)
     await sleep(120)
-    const bulletR = await waitFor(page, (vl) => {
-      const st = vl.adapter.read()
-      if (!st || st.mode !== 1) return false
-      const es = vl.adapter.entities().list
-      return es.some((e) => e.kind === 1 && e.vx > 1)
-    }, 3000, 'player bullet flying right')
-    check('auto-fire starts without input: player bullets (kind 1) head right', bulletR < 3000, `${bulletR} ms`)
+    const bulletR = await waitBulletVx(page, 1, 3000)
+    check('auto-fire starts without input: player bullets (kind 1) head right', bulletR >= 0, `${bulletR} ms`)
 
-    // movement: WASD and arrows
-    const moveOf = async (key, ms) => {
-      const a = await snapOf(page)
-      await page.keyboard.down(key)
-      await sleep(ms)
-      await page.keyboard.up(key)
-      await sleep(40)
-      const z = await snapOf(page)
-      return { dx: z.player.x - a.player.x, dy: z.player.y - a.player.y, a, z }
+    // ── WASD / arrows are thrust in the aim frame (forward = ship → mouse) ──
+    const s8 = (b) => (b > 127 ? b - 256 : b)
+    const moveOf = async (keys, ms) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await settleLevelup(page) // a level-up pauses the sim (mode 2): settle first
+        const a = await snapOf(page)
+        if (a.mode !== 1) return { dx: 0, dy: 0, dist: 0, mid: { word: 0, aimVec: { x: 0, y: 0 } }, mode: a.mode }
+        for (const k of keys) await page.keyboard.down(k)
+        await sleep(80)
+        const mid = await page.evaluate(() => window.__voidlance.lastInput())
+        await sleep(Math.max(0, ms - 80))
+        for (const k of keys) await page.keyboard.up(k)
+        await sleep(45)
+        const z = await snapOf(page)
+        if (z.mode === 2) { await settleLevelup(page); continue } // interrupted: settle and redo
+        const dx = z.player.x - a.player.x
+        const dy = z.player.y - a.player.y
+        return { dx, dy, dist: Math.hypot(dx, dy), mid, mode: z.mode }
+      }
+      return { dx: 0, dy: 0, dist: 0, mid: { word: 0, aimVec: { x: 0, y: 0 } }, mode: 2 }
     }
-    const mvD = await moveOf('d', 500)
-    check('D moves the player right (≥ 50 px in 0.5 s)', mvD.dx > 50 && Math.abs(mvD.dy) < 12, `dx=${mvD.dx.toFixed(1)} dy=${mvD.dy.toFixed(1)}`)
-    const mvA = await moveOf('a', 400)
-    check('A moves the player left', mvA.dx < -35, `dx=${mvA.dx.toFixed(1)}`)
-    const mvW = await moveOf('w', 400)
-    check('W moves the player up', mvW.dy < -35, `dy=${mvW.dy.toFixed(1)}`)
-    const mvDown = await moveOf('ArrowDown', 400)
-    check('ArrowDown moves the player down', mvDown.dy > 35, `dy=${mvDown.dy.toFixed(1)}`)
-    const mvRight = await moveOf('ArrowRight', 350)
-    check('ArrowRight moves the player right', mvRight.dx > 30, `dx=${mvRight.dx.toFixed(1)}`)
-    check('no vertical/horizontal drift while a single key is held', Math.abs(mvW.dx) < 12 && Math.abs(mvD.dy) < 12)
+
+    await pointAt(page, 1, 0) // mouse held to the right of the ship → aim = +x
+    const liIdle = await page.evaluate(() => window.__voidlance.lastInput())
+    check('aim right of the ship: CMD_INPUT a sets the analog flag (bit 24) with a zero vector while idle', (liIdle.word & 0x01000000) !== 0 && ((liIdle.word >>> 8) & 0xff) === 0 && ((liIdle.word >>> 16) & 0xff) === 0 && liIdle.aimVec.x === 1 && Math.abs(liIdle.aimVec.y) < 0.02, `word=0x${liIdle.word.toString(16)} aim=(${liIdle.aimVec.x.toFixed(2)},${liIdle.aimVec.y.toFixed(2)})`)
+    const mvW = await moveOf(['w'], 500)
+    check('mouse right of the ship: W moves the ship toward the aim (+x, no y)', mvW.dx > 50 && Math.abs(mvW.dy) < 10, `dx=${mvW.dx.toFixed(1)} dy=${mvW.dy.toFixed(1)}`)
+    check('W with aim +x packs i8 (mx=127, my=0) in bits 8..23', s8((mvW.mid.word >>> 8) & 0xff) === 127 && s8((mvW.mid.word >>> 16) & 0xff) === 0 && (mvW.mid.word & 0x01000000) !== 0, `0x${mvW.mid.word.toString(16)}`)
+    const mvS = await moveOf(['s'], 450)
+    check('S moves the ship away from the aim (−x), still on the x axis', mvS.dx < -35 && Math.abs(mvS.dy) < 10, `dx=${mvS.dx.toFixed(1)} dy=${mvS.dy.toFixed(1)}`)
+    check('S packs mx=-127 as a two\'s-complement i8 byte (0x81)', s8((mvS.mid.word >>> 8) & 0xff) === -127 && s8((mvS.mid.word >>> 16) & 0xff) === 0, `0x${mvS.mid.word.toString(16)}`)
+    const mvD = await moveOf(['d'], 450)
+    check('D strafes right of the aim: perpendicular (+y when aiming +x)', mvD.dy > 35 && Math.abs(mvD.dx) < 10, `dx=${mvD.dx.toFixed(1)} dy=${mvD.dy.toFixed(1)}`)
+    const mvA = await moveOf(['a'], 450)
+    check('A strafes left of the aim: perpendicular (−y when aiming +x)', mvA.dy < -35 && Math.abs(mvA.dx) < 10, `dx=${mvA.dx.toFixed(1)} dy=${mvA.dy.toFixed(1)}`)
+    const mvArrowUp = await moveOf(['ArrowUp'], 350)
+    check('ArrowUp is forward like W (toward the aim, +x)', mvArrowUp.dx > 30 && Math.abs(mvArrowUp.dy) < 10, `dx=${mvArrowUp.dx.toFixed(1)} dy=${mvArrowUp.dy.toFixed(1)}`)
+    const mvArrowLeft = await moveOf(['ArrowLeft'], 300)
+    check('ArrowLeft strafes left like A (perpendicular, −y)', mvArrowLeft.dy < -25 && Math.abs(mvArrowLeft.dx) < 10, `dx=${mvArrowLeft.dx.toFixed(1)} dy=${mvArrowLeft.dy.toFixed(1)}`)
+
+    await pointAt(page, 0, -1) // mouse held above the ship → aim = −y
+    const liUp = await page.evaluate(() => window.__voidlance.lastInput())
+    const mvWu = await moveOf(['w'], 400)
+    check('mouse above the ship: W moves the ship up toward the aim (−y, no x)', mvWu.dy < -35 && Math.abs(mvWu.dx) < 10 && Math.abs(liUp.aimVec.x) < 0.02 && liUp.aimVec.y < -0.98, `dx=${mvWu.dx.toFixed(1)} dy=${mvWu.dy.toFixed(1)}`)
+    check('W with aim −y packs my=-127 (0x81) in bits 16..23, mx=0', s8((mvWu.mid.word >>> 16) & 0xff) === -127 && s8((mvWu.mid.word >>> 8) & 0xff) === 0, `0x${mvWu.mid.word.toString(16)}`)
+    const mvSu = await moveOf(['s'], 320)
+    check('S moves the ship away from an upward aim (+y)', mvSu.dy > 25 && Math.abs(mvSu.dx) < 10, `dx=${mvSu.dx.toFixed(1)} dy=${mvSu.dy.toFixed(1)}`)
+    const mvDu = await moveOf(['d'], 320)
+    check('D strafes right of an upward aim (+x): r = (-fy, fx) = (1, 0)', mvDu.dx > 25 && Math.abs(mvDu.dy) < 10, `dx=${mvDu.dx.toFixed(1)} dy=${mvDu.dy.toFixed(1)}`)
+    const mvAu = await moveOf(['a'], 320)
+    check('A strafes left of an upward aim (−x)', mvAu.dx < -25 && Math.abs(mvAu.dy) < 10, `dx=${mvAu.dx.toFixed(1)} dy=${mvAu.dy.toFixed(1)}`)
+
+    // diagonal thrust is normalised: same displacement per ms as a cardinal press
+    const mvCard = await moveOf(['w'], 500)
+    await moveOf(['s'], 500)
+    const mvDiag = await moveOf(['w', 'a'], 500)
+    const cardLen = Math.hypot(mvCard.dx, mvCard.dy)
+    const diagLen = Math.hypot(mvDiag.dx, mvDiag.dy)
+    check('diagonal thrust (W+A) is normalised: displacement matches the cardinal press within 12%', near(diagLen, cardLen, cardLen * 0.12) && diagLen > 40 && cardLen > 40, `cardinal ${cardLen.toFixed(1)} px vs diagonal ${diagLen.toFixed(1)} px`)
+    check('W+A travels at 45° between forward and left (≈ −x, −y equally)', mvDiag.dx < -35 && mvDiag.dy < -35 && near(Math.abs(mvDiag.dx), Math.abs(mvDiag.dy), 12), `dx=${mvDiag.dx.toFixed(1)} dy=${mvDiag.dy.toFixed(1)}`)
+    const diagMx = s8((mvDiag.mid.word >>> 8) & 0xff)
+    const diagMy = s8((mvDiag.mid.word >>> 16) & 0xff)
+    check('diagonal packs the normalised i8 vector (≈ ±90 per axis, |v| ≈ 127)', near(Math.abs(diagMx), 90, 3) && near(Math.abs(diagMy), 90, 3) && near(Math.hypot(diagMx, diagMy), 127, 2), `(${diagMx}, ${diagMy})`)
 
     // mouse aim turns the fire stream: point left of the player
+    await settleLevelup(page)
     const aimLeft = await page.evaluate(() => {
       const st = window.VoidLanceAdapter.read()
       const r = document.getElementById('game-canvas').getBoundingClientRect()
@@ -616,30 +721,48 @@ try {
     })
     await page.mouse.move(aimLeft.x, aimLeft.y)
     await sleep(120)
-    const bulletL = await waitFor(page, (vl, arg) => {
-      const st = vl.adapter.read()
-      if (!st || st.mode !== 1) return false
-      const es = vl.adapter.entities().list
-      return es.some((e) => e.kind === 1 && (arg > 0 ? e.vx > 1 : e.vx < -1))
-    }, 2500, 'player bullet aimed toward the mouse', aimLeft.expectVx)
-    check('mouse aim steers auto-fire toward the cursor', bulletL < 2500, `${bulletL} ms, side=${aimLeft.expectVx}`)
+    const bulletL = await waitBulletVx(page, aimLeft.expectVx, 3000)
+    check('mouse aim steers auto-fire toward the cursor', bulletL >= 0, `${bulletL} ms, side=${aimLeft.expectVx}`)
 
-    // dash: Space sets the cooldown, i-frames, HUD shows the cooling readout
+    // dash: Space with no keys dashes along the aim; cooldown, i-frames, HUD
+    await settleLevelup(page)
     const preDash = await snapOf(page)
     await page.keyboard.press('Space')
     await sleep(70)
     let dashS = await snapOf(page)
     let dashD = (await both(page)).d
     const dashAudio = await audioEventsOf(page)
-    check('Space dashes: cooldown starts near 2200 ms and i-frames are up', dashS.player.dashCdMs > 1850 && dashS.player.dashCdMs <= 2200 && dashS.player.dashCdMaxMs === 2200 && dashS.player.invulnMs > 0 && preDash.player.dashCdMs === 0, show({ cd: dashS.player.dashCdMs, inv: dashS.player.invulnMs }))
+    check('Space dashes: cooldown starts near 2200 ms and i-frames are up', preDash.mode === 1 && dashS.player.dashCdMs > 1850 && dashS.player.dashCdMs <= 2200 && dashS.player.dashCdMaxMs === 2200 && dashS.player.invulnMs > 0 && preDash.player.dashCdMs === 0, show({ cd: dashS.player.dashCdMs, inv: dashS.player.invulnMs }))
     check('HUD during dash: dash-ready class off, readout in seconds', dashD.vitals.dashReady === false && /^\d\.\dS$/.test(dashD.vitals.dashState) && parseFloat(dashD.vitals.dashFill) < 100, `${dashD.vitals.dashState} ${dashD.vitals.dashFill}`)
     check('dash hook played', dashAudio.includes('dash'))
-    const dashReadyIn = await waitFor(page, (vl) => {
-      const st = vl.adapter.read()
-      return !!(st && st.mode !== 2 && st.mode !== 1 ? false : st && st.player && st.player.dashCdMs === 0)
-    }, 4000, 'dash cooldown ends')
+    const dashReadyIn = await waitDashReady(page, 4500)
     const afterDash = await both(page)
-    check('dash cooldown ends (~2.2 s): READY + dash-ready class back', afterDash.s.player.dashCdMs === 0 && afterDash.r.player.dashCdMs === 0 && afterDash.d.vitals.dashReady === true && afterDash.d.vitals.dashState === 'READY' && afterDash.d.vitals.dashFill === '100%', `${dashReadyIn} ms`)
+    check('dash cooldown ends (~2.2 s): READY + dash-ready class back', dashReadyIn >= 0 && afterDash.s.player.dashCdMs === 0 && afterDash.r.player.dashCdMs === 0 && afterDash.d.vitals.dashReady === true && afterDash.d.vitals.dashState === 'READY' && afterDash.d.vitals.dashFill === '100%', `${dashReadyIn} ms`)
+
+    // dash follows the thrust vector (analog move vector), not raw world axes
+    const thrustDash = async (aimDx, aimDy, key) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await settleLevelup(page)
+        await pointAt(page, aimDx, aimDy)
+        if ((await settleLevelup(page)) !== 1) return { dx: 0, dy: 0, cd: 0, mode: 2 }
+        const a = await snapOf(page)
+        await page.keyboard.down(key)
+        await sleep(40)
+        await page.keyboard.press('Space')
+        await sleep(210)
+        await page.keyboard.up(key)
+        await sleep(40)
+        const z = await snapOf(page)
+        if (z.mode === 2) { await settleLevelup(page); continue }
+        return { dx: z.player.x - a.player.x, dy: z.player.y - a.player.y, cd: z.player.dashCdMs, mode: z.mode }
+      }
+      return { dx: 0, dy: 0, cd: 0, mode: 2 }
+    }
+    const td = await thrustDash(1, 0, 'w') // aim +x, thrust forward
+    check('dash travels along the thrust vector: aim +x, W + Space bursts +x (~120 px, no y) and sets the cooldown', td.dx > 85 && Math.abs(td.dy) < 14 && td.cd > 0, `dx=${td.dx.toFixed(1)} dy=${td.dy.toFixed(1)} cd=${td.cd}`)
+    await waitDashReady(page, 4500)
+    const te = await thrustDash(0, -1, 's') // aim −y, thrust away from the aim
+    check('dash follows thrust away from the aim too: aim −y, S + Space bursts +y', te.dy > 80 && Math.abs(te.dx) < 16, `dx=${te.dx.toFixed(1)} dy=${te.dy.toFixed(1)}`)
 
     // aim at the nearest enemy and farm kills
     const farm = await farmUntil(page, (st) => st.kills >= 5 && st.creditsEarned >= 10, 15000)
@@ -659,6 +782,7 @@ try {
     check('xp orbs are picked up: walking onto a drop raises xp (or level)', gotOrb && (sOrb.xp > 0 || sOrb.level > 1), show({ xp: sOrb.xp, level: sOrb.level }))
 
     // pause: P freezes the sim clock, HUD stays, pause overlay shows
+    await settleLevelup(page) // start the pause in a plain run frame (mode 1)
     await page.keyboard.press('p')
     await sleep(160)
     const pA = await both(page)
@@ -696,9 +820,9 @@ try {
     check('RESUME button resumes the run', pF.d.paused === false && pF.d.overlays.pause === false && pF.d.hudVisible === true, show(pF.d.overlays))
 
     // abandon from the pause overlay → dead summary, credits banked
-    const preAbandon = await snapOf(page)
     await page.keyboard.press('p')
-    await sleep(140)
+    await sleep(160)
+    const pausedRef = await snapOf(page) // frozen while paused: the exact banked values
     const r2 = await rectsOf(page)
     await page.mouse.click(r2.btnAbandon.cx, r2.btnAbandon.cy)
     await sleep(260)
@@ -706,7 +830,7 @@ try {
     b = await both(page)
     d = b.d
     check('ABANDON RUN: mode 3, dead summary shown with class dead, pause gone, stage data-mode 3', s.mode === 3 && d.stageMode === '3' && d.overlays.summary && !d.overlays.pause && !d.overlays.title && d.summary.dead && !d.summary.victory && d.paused === false, show(d.overlays))
-    check('dead summary: lastRun banked (victory=false, sector 1, kills/credits/time/level carried)', s.lastRun.victory === false && s.lastRun.sector === 1 && s.lastRun.kills === preAbandon.kills && s.lastRun.credits === preAbandon.creditsEarned && s.lastRun.credits > 0 && s.lastRun.level === preAbandon.level && s.lastRun.timeMs >= preAbandon.runTimeMs && s.meta.credits === s.lastRun.credits && s.meta.runs === 1 && s.meta.wins === 0 && s.meta.lifetimeCredits === s.lastRun.credits, show({ lr: s.lastRun, meta: s.meta.credits }))
+    check('dead summary: lastRun banked (victory=false, sector 1, kills/credits/time/level carried)', s.lastRun.victory === false && s.lastRun.sector === 1 && s.lastRun.kills === pausedRef.kills && s.lastRun.credits === pausedRef.creditsEarned && s.lastRun.credits > 0 && s.lastRun.level === pausedRef.level && s.lastRun.timeMs >= pausedRef.runTimeMs && s.meta.credits === s.lastRun.credits && s.meta.runs === 1 && s.meta.wins === 0 && s.meta.lifetimeCredits === s.lastRun.credits, show({ lr: s.lastRun, meta: s.meta.credits }))
     check('dead summary DOM: RUN ENDED · SECTOR 1 OF 3 / SIGNAL LOST / stats from lastRun', d.summary.kicker === 'RUN ENDED · SECTOR 1 OF 3' && d.summary.title === 'SIGNAL LOST' && d.summary.line === "HULL GAVE OUT. THE VOID DIDN'T NOTICE." && d.summary.sector === '1 / 3' && d.summary.time === clockFmt(s.lastRun.timeMs) && d.summary.level === String(s.lastRun.level) && d.summary.kills === commas(s.lastRun.kills) && d.summary.credits === '+' + commas(s.lastRun.credits) && d.summary.bosses === '0' && d.summary.retryLabel === 'RETRY', show({ kicker: d.summary.kicker, credits: d.summary.credits }))
     check('death hook played on abandon', (await audioEventsOf(page)).includes('death'))
     const env1 = await envelopeOf(page)
@@ -714,13 +838,14 @@ try {
     check('autosave envelope is { b64 } → 512-byte snapshot (mode 3, banked credits, meta.runs 1)', !!env1 && Object.keys(env1).join() === 'b64' && !!dec1 && dec1.version === 1 && dec1.mode === 3 && dec1.lastCredits === s.lastRun.credits && dec1.metaCredits === s.meta.credits && dec1.runs === 1 && dec1.lastSector === 1, dec1 ? `mode=${dec1.mode} credits=${dec1.metaCredits}` : 'bad envelope')
 
     // retry → fresh run with a new seed
+    const banked1 = s.lastRun.credits
     const r3 = await rectsOf(page)
     await page.mouse.click(r3.btnRetry.cx, r3.btnRetry.cy)
     await sleep(260)
     s = await snapOf(page)
     b = await both(page)
     d = b.d
-    check('RETRY starts a fresh run: mode 1, sector 1, level 1, 0 kills/credits, new seed', s.mode === 1 && s.sector === 1 && s.level === 1 && s.kills === 0 && s.creditsEarned === 0 && s.runTimeMs < 1200 && s.seed !== seed1 && s.meta.runs === 1 && s.meta.credits === preAbandon.creditsEarned, show({ seed: s.seed, runMs: s.runTimeMs }))
+    check('RETRY starts a fresh run: mode 1, sector 1, level 1, 0 kills/credits, new seed', s.mode === 1 && s.sector === 1 && s.level === 1 && s.kills === 0 && s.creditsEarned === 0 && s.runTimeMs < 1200 && s.seed !== seed1 && s.meta.runs === 1 && s.meta.credits === banked1, show({ seed: s.seed, runMs: s.runTimeMs, credits: s.meta.credits }))
     check('retry DOM: HUD visible, summary hidden, HULL 80 again', d.stageMode === '1' && d.hudVisible === true && !d.overlays.summary && d.vitals.hullNum === '80' && d.run.levelNum === 'LV 1' && d.run.kills === '0', show({ o: d.overlays, hull: d.vitals.hullNum, lv: d.run.levelNum }))
 
     // second run: die quickly with abandon, then back to title
@@ -1258,9 +1383,10 @@ try {
     await page.mouse.click(r.btnStart.cx, r.btnStart.cy)
     await sleep(220)
     const a = await snapOf(page)
-    await page.keyboard.down('d')
+    await pointAt(page, 1, 0, 200) // aim right, then W = toward the aim
+    await page.keyboard.down('w')
     await sleep(450)
-    await page.keyboard.up('d')
+    await page.keyboard.up('w')
     await sleep(40)
     const moved = await snapOf(page)
     const dx = moved.player.x - a.player.x
@@ -1268,7 +1394,7 @@ try {
     await sleep(160)
     const z = await snapOf(page)
     const c0 = await canvasStats(page)
-    check('reduced motion: run starts, movement + dash still work', a.mode === 1 && moved.mode === 1 && dx > 30 && z.mode === 1 && z.player.dashCdMs > 0 && z.runTimeMs > a.runTimeMs + 300, `dx=${dx.toFixed(0)} cd=${z.player.dashCdMs}`)
+    check('reduced motion: run starts, aim-relative thrust + dash still work', a.mode === 1 && moved.mode === 1 && dx > 30 && z.mode === 1 && z.player.dashCdMs > 0 && z.runTimeMs > a.runTimeMs + 300, `dx=${dx.toFixed(0)} cd=${z.player.dashCdMs}`)
     check('reduced motion: canvas still renders the arena', c0.nonblank > 1500 && c0.cyan > 10, `nonblank=${c0.nonblank}`)
     checkClean('reduced motion', red.diag)
     await red.context.close()

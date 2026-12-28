@@ -29,7 +29,7 @@ Modes: 0 title, 1 run, 2 level_up (paused), 3 dead, 4 victory.
 
 | cmd | name | args | behaviour |
 |---|---|---|---|
-| 0 | INPUT | a=buttons (bit0 up, 1 down, 2 left, 3 right, 4 dash edge), b=packed i16 aim (low dx, high dy) | advances clock, latches input+aim; dash edge consumed on the first tick of the call |
+| 0 | INPUT | a=buttons (bit0 up, 1 down, 2 left, 3 right, 4 dash edge) + analog move (bit24 flag, i8 move_x bits 8..15, i8 move_y bits 16..23), b=packed i16 aim (low dx, high dy) | advances clock, latches input+aim; dash edge consumed on the first tick of the call |
 | 1 | CHOOSE | a = slot 0..2 | mode 2 only; applies offer, resumes run when pending hits 0 |
 | 2 | REROLL | — | mode 2 && rerolls > 0; re-rolls avoiding the current set when ≥3 others exist |
 | 3 | START | a = ship (must be unlocked), b = seed u32 (0 → `0x564F4944`) | modes 0/3/4 → new run |
@@ -38,6 +38,21 @@ Modes: 0 title, 1 run, 2 level_up (paused), 3 dead, 4 victory.
 | 6 | ABANDON | — | modes 1/2 → bank run, mode 3 (emits DEATH with banked credits) |
 | 7 | DISMISS | — | modes 3/4 → mode 0 |
 | 8+ | — | — | no-op |
+
+**Analog move (CONTRACT §3 amendment).** When `a` bit24 (`0x01000000`) is set,
+bits 8..15 are an i8 world-space move_x and bits 16..23 an i8 world-space
+move_y (two's complement, any magnitude; sign-extended by the core). The core
+normalises the vector with the same integer `isqrt` + Q10 direction used for
+aim and moves the player at **full move speed**; a zero vector means "no
+movement". While bit24 is set the dir bits 0..3 are ignored entirely. With
+bit24 clear, bytes 8..23 are ignored and the 4-bit world-axis behaviour is
+unchanged. Dash direction follows the active movement vector: analog (when
+bit24 is set and the vector is non-zero), else dir bits, else aim. The whole
+`a` word is latched in `Frame` for the ticks of the call (the dash edge is
+still consumed after the first tick). Aim-relative controls are page-side: with
+aim `f` (Q10 unit) and right `r = (-fy, fx)`, a local stick `(lx, ly)` (local
++`x` = strafe right, local `-y` = "W" = forward toward aim) maps to world
+`f * (-ly) + r * lx`, packed into the analog bytes.
 
 `game_step` returns bit0 = 1 iff the snapshot-facing state changed. Tick work in
 mode 1 always changes `run_time_ms`. Aim changes alone are not dirty.
@@ -267,10 +282,10 @@ event types and bank consistency.
 
 ## Verification status
 
-- `blood test`: 23 tests (12 core unit + bot battery + 10 frame/ABI tests).
+- `blood test`: 25 tests (13 core unit + bot battery + 11 frame/ABI tests).
 - `blood check`, `blood lint`: clean (0 findings).
-- `node tools/verify_wasm.mjs`: 383 checks.
-- `./build.sh`: 67,065 bytes, sha256 `a8fcfc3b…7827fd` (rebuild to confirm).
+- `node tools/verify_wasm.mjs`: 413 checks.
+- `./build.sh`: 67,196 bytes, sha256 `6dd65806249e51f8ec3ec7a8fa9af614ecc173a7abb8be568b9a1fa38280cbd0`.
 
 ## Open TODOs / known limits
 
@@ -286,3 +301,7 @@ event types and bank consistency.
 - Tuning: kiter never drops below ~75 hull on these seeds, so the touch
   difficulty comes from the bot's perfect dodging; human difficulty may want a
   second battery (e.g. no-dash or slower-reaction bot) if it needs tightening.
+- Analog move: the core only consumes a world-space analog vector; the
+  aim-relative mapping (local stick -> world vector) lives in the wiring lane
+  and is exercised by the `aim_relative_a` tests in both test files plus
+  `tools/verify_wasm.mjs` (W with aim +y moves +y; W with aim +x moves +x).

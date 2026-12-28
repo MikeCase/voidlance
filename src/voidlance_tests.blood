@@ -32,6 +32,18 @@ priv fn pack_aim_px(dx: i32, dy: i32) -> u32 {
     ax.to_u32() | (ay.to_u32() << 16)
 }
 
+/// Packs an aim-relative local stick into a CMD_INPUT `a` word: local +x is
+/// screen-right of aim (r = (-fy, fx)), local -y is "W" (forward, toward aim).
+pub fn aim_relative_a(aim_dx: i32, aim_dy: i32, local_x: i32, local_y: i32, dash: bool) -> u32 {
+    let (fx, fy) = norm_q10(aim_dx.to_i64(), aim_dy.to_i64())
+    let (rx, ry) = (-fy, fx)
+    let fwd = -local_y
+    let wx = (fx.to_i64() * fwd.to_i64() + rx.to_i64() * local_x.to_i64()) / 1024
+    let wy = (fy.to_i64() * fwd.to_i64() + ry.to_i64() * local_x.to_i64()) / 1024
+    let a = BTN_ANALOG | ((wx & 0xFF).to_u32() << MOVE_X_SHIFT) | ((wy & 0xFF).to_u32() << MOVE_Y_SHIFT) | (if dash { BTN_DASH } else { 0u32 })
+    a
+}
+
 priv fn fresh_run(seed: u32) -> State {
     let s = State.new()
     let ok = start_run(mut s, 0u32, seed)
@@ -1303,6 +1315,132 @@ test "unit: events, kills, pickups, event queue cap" {
     assert has_p && pe.a == 0 && pe.b == 3 && pe.c == 3
     let (has_h, he) = find_ev(s, EV_HIT)
     assert has_h && he.a == KIND_ENEMY && he.c == 0
+}
+
+test "unit: analog move (CMD_INPUT bit24), sign extension, dash, aim-relative" {
+    // Pack an analog move into the CMD_INPUT `a` word:
+    // bit24 flag + i8 move_x at bits 8..15 + i8 move_y at bits 16..23.
+    let a = BTN_ANALOG | (((127i32 & 0xFF).to_u32()) << MOVE_X_SHIFT)
+    assert BTN_ANALOG == 16777216u32 && MOVE_X_SHIFT == 8u32 && MOVE_Y_SHIFT == 16u32
+    assert sign_i8(0u8) == 0 && sign_i8(127u8) == 127 && sign_i8(128u8) == -128 && sign_i8(255u8) == -1 && sign_i8(156u8) == -100
+
+    // +x analog: one tick moves at full move speed (dir_vel(1024,0,215)=880).
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    let x0 = s.px
+    let y0 = s.py
+    tick(mut s, a)
+    assert s.px == x0 + 880 && s.py == y0 && s.pvx == 880 && s.pvy == 0
+
+    // Negative i8 bytes: -100 in x and in y.
+    let s2 = fresh_run(102)
+    s2.spawn_timer_ms = 1000000
+    tick(mut s2, BTN_ANALOG | ((((-100i32) & 0xFF).to_u32()) << MOVE_X_SHIFT))
+    assert s2.px == x0 - 880 && s2.py == y0 && s2.pvx == -880 && s2.pvy == 0
+    let s3 = fresh_run(103)
+    s3.spawn_timer_ms = 1000000
+    tick(mut s3, BTN_ANALOG | ((((-100i32) & 0xFF).to_u32()) << MOVE_Y_SHIFT))
+    assert s3.px == x0 && s3.py == y0 - 880 && s3.pvx == 0 && s3.pvy == -880
+    // Full-scale negative (-128) normalises to the same axis unit direction.
+    let s3b = fresh_run(104)
+    s3b.spawn_timer_ms = 1000000
+    tick(mut s3b, BTN_ANALOG | ((128u32) << MOVE_X_SHIFT))
+    assert s3b.px == x0 - 880
+    // (-128,-128) on a diagonal: isqrt(2*128^2)=181 -> dir (-724,-724) -> v -622.
+    let s3c = fresh_run(105)
+    s3c.spawn_timer_ms = 1000000
+    tick(mut s3c, BTN_ANALOG | ((128u32) << MOVE_X_SHIFT) | ((128u32) << MOVE_Y_SHIFT))
+    assert s3c.pvx == -622 && s3c.pvy == -622
+
+    // Diagonal normalisation: (127,127) and (100,100) both give Q10 (726,726),
+    // i.e. 726*215/250 = 624 sub-units per axis at full speed.
+    let s4 = fresh_run(106)
+    s4.spawn_timer_ms = 1000000
+    tick(mut s4, BTN_ANALOG | ((127u32) << MOVE_X_SHIFT) | ((127u32) << MOVE_Y_SHIFT))
+    assert s4.px == x0 + 624 && s4.py == y0 + 624 && s4.pvx == 624 && s4.pvy == 624
+    let s5 = fresh_run(107)
+    s5.spawn_timer_ms = 1000000
+    tick(mut s5, BTN_ANALOG | ((100u32) << MOVE_X_SHIFT) | ((100u32) << MOVE_Y_SHIFT))
+    assert s5.px == x0 + 624 && s5.py == y0 + 624
+    // Small magnitudes normalise too: (1, 0) is full speed along +x.
+    let s5b = fresh_run(108)
+    s5b.spawn_timer_ms = 1000000
+    tick(mut s5b, BTN_ANALOG | (1u32 << MOVE_X_SHIFT))
+    assert s5b.px == x0 + 880
+
+    // Analog present ignores the dir bits 0..3 (even with a diagonal press).
+    let s6 = fresh_run(109)
+    s6.spawn_timer_ms = 1000000
+    tick(mut s6, BTN_ANALOG | ((127u32) << MOVE_X_SHIFT) | BTN_RIGHT | BTN_DOWN | BTN_LEFT | BTN_UP)
+    assert s6.px == x0 + 880 && s6.py == y0
+    // Zero analog vector with the flag set means no movement, dir bits ignored.
+    let s7 = fresh_run(110)
+    s7.spawn_timer_ms = 1000000
+    tick(mut s7, BTN_ANALOG | BTN_RIGHT | BTN_DOWN)
+    assert s7.px == x0 && s7.py == y0 && s7.pvx == 0 && s7.pvy == 0
+    // Bit24 clear: bytes 8..23 are ignored, 4-bit dir behaviour unchanged.
+    let s8 = fresh_run(111)
+    s8.spawn_timer_ms = 1000000
+    tick(mut s8, ((127u32) << MOVE_X_SHIFT) | ((127u32) << MOVE_Y_SHIFT))
+    assert s8.px == x0 && s8.py == y0
+    tick(mut s8, BTN_RIGHT)
+    assert s8.px == x0 + 880 && s8.py == y0
+    tick(mut s8, BTN_UP)
+    assert s8.px == x0 + 880 && s8.py == y0 - 880
+
+    // Dash follows the analog vector (3x speed = dir_vel(1024/..., 645)).
+    let s9 = fresh_run(112)
+    s9.spawn_timer_ms = 1000000
+    clear_events(mut s9)
+    tick(mut s9, BTN_ANALOG | ((((-100i32) & 0xFF).to_u32()) << MOVE_Y_SHIFT) | BTN_DASH)
+    assert s9.dash_dir_x == 0 && s9.dash_dir_y == -1024
+    assert s9.dash_timer_ms == DASH_MS - TICK_MS && s9.dash_cd_ms == 2200 && s9.invuln_ms == DASH_IFRAMES_MS
+    assert s9.px == x0 && s9.py == y0 - 2641 && s9.pvy == -2641
+    assert count_ev(s9, EV_DASH) == 1
+    // Dash wins over aim when analog is active (aim right, thrust up).
+    let s10 = fresh_run(113)
+    s10.spawn_timer_ms = 1000000
+    s10.aim_x = 1024
+    s10.aim_y = 0
+    tick(mut s10, BTN_ANALOG | ((((-100i32) & 0xFF).to_u32()) << MOVE_Y_SHIFT) | BTN_DASH)
+    assert s10.dash_dir_x == 0 && s10.dash_dir_y == -1024
+    assert s10.px == x0 && s10.py == y0 - 2641
+    // No movement vector + no analog: dash goes along aim (existing behaviour).
+    let s11 = fresh_run(114)
+    s11.spawn_timer_ms = 1000000
+    tick(mut s11, BTN_DASH)
+    assert s11.px == x0 + 2641 && s11.py == y0
+
+    // Aim-relative thrust: rotate a local "W" (forward) stick into the aim
+    // frame and feed the world vector as analog input. With aim in +y, W
+    // pushes the player toward +y (toward the aim direction).
+    let s12 = fresh_run(115)
+    s12.spawn_timer_ms = 1000000
+    apply_aim_packed(mut s12, pack_aim_px(0, 100))
+    assert s12.aim_x == 0 && s12.aim_y == 1024
+    // local (0,-127) = W: forward = +aim = (0, 1024) -> world (0, 127).
+    let w_up_y = aim_relative_a(0, 100, 0, -127, false)
+    assert ((w_up_y >> 8) & 0xFF) == 0u32 && ((w_up_y >> 16) & 0xFF) == 127u32
+    tick(mut s12, w_up_y)
+    assert s12.px == x0 && s12.py == y0 + 880
+    // With aim in +x, the same W gives world (+127, 0) and moves toward +x.
+    let s13 = fresh_run(116)
+    s13.spawn_timer_ms = 1000000
+    apply_aim_packed(mut s13, pack_aim_px(100, 0))
+    assert s13.aim_x == 1024 && s13.aim_y == 0
+    let w_up_x = aim_relative_a(100, 0, 0, -127, false)
+    assert ((w_up_x >> 8) & 0xFF) == 127u32 && ((w_up_x >> 16) & 0xFF) == 0u32
+    tick(mut s13, w_up_x)
+    assert s13.px == x0 + 880 && s13.py == y0
+    // Strafe "D" (local +x) with aim +x maps to world (0,127) (screen down).
+    let strafe = aim_relative_a(100, 0, 127, 0, false)
+    assert ((strafe >> 8) & 0xFF) == 0u32 && ((strafe >> 16) & 0xFF) == 127u32
+    tick(mut s13, strafe)
+    assert s13.px == x0 + 880 && s13.py == y0 + 880
+    // Backpedal "S" (local +y) with aim +x maps to world (-127, 0).
+    let back = aim_relative_a(100, 0, 0, 127, false)
+    assert ((back >> 8) & 0xFF) == 129u32 && ((back >> 16) & 0xFF) == 0u32   // 129 = -127 as u8
+    assert sign_i8(129u8) == -127
 }
 
 test "unit: tick determinism (two seeds, scripted kiter inputs)" {

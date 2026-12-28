@@ -144,10 +144,12 @@ pub fn frame_open() -> u64 {
 /// Advances the simulation to `now_ms` and applies one command (CONTRACT.md
 /// §3). First step after open/load anchors the clock without ticking. CMD_INPUT
 /// advances the clock (up to 4 ticks of 16 ms, remainder kept, overflow
-/// dropped), latches buttons and aim, and consumes the dash edge on the first
-/// tick. Every other command sets `last_ms = max(last_ms, now_ms)`, clears the
-/// accumulator and applies without ticking. Returns bit0 = 1 when simulation
-/// state changed, 0 otherwise (or for an invalid handle).
+/// dropped), latches the full `a` word (buttons, dash edge bit4, and the
+/// analog-move flag bit24 + i8 move_x/move_y in bits 8..23) and the packed
+/// aim, and consumes the dash edge on the first tick. Every other command sets
+/// `last_ms = max(last_ms, now_ms)`, clears the accumulator and applies without
+/// ticking. Returns bit0 = 1 when simulation state changed, 0 otherwise (or
+/// for an invalid handle).
 pub fn frame_step(handle: u64, now_ms: u64, cmd: u32, a: u32, b: u32) -> u32 {
     let .Some(f) = std.hot.try_box_take<Frame>(handle) else { return 0u32 }
     defer { std.hot.box_put<Frame>(handle, move f) }

@@ -28,12 +28,25 @@ pub const CMD_SELECT_SHIP: u32 = 5
 pub const CMD_ABANDON: u32 = 6
 pub const CMD_DISMISS: u32 = 7
 
-// Input button bits.
+// Input button bits (CMD_INPUT `a`).
 pub const BTN_UP: u32 = 1
 pub const BTN_DOWN: u32 = 2
 pub const BTN_LEFT: u32 = 4
 pub const BTN_RIGHT: u32 = 8
 pub const BTN_DASH: u32 = 16
+/// Analog-move present flag (bit24). When set, bits 8..15 are i8 move_x and
+/// bits 16..23 are i8 move_y (world-space thrust vector, any magnitude); the
+/// core normalises the direction and ignores the dir bits 0..3.
+pub const BTN_ANALOG: u32 = 1u32 << 24
+/// Shift of the i8 move_x byte inside `a` (bits 8..15).
+pub const MOVE_X_SHIFT: u32 = 8
+/// Shift of the i8 move_y byte inside `a` (bits 16..23).
+pub const MOVE_Y_SHIFT: u32 = 16
+
+/// Sign-extends one byte (two's-complement i8 stored in a u8) to i32.
+pub fn sign_i8(b: u8) -> i32 {
+    if b >= 128u8 { b.to_i32() - 256 } else { b.to_i32() }
+}
 
 // Event types (0..18).
 pub const EV_SHOT: u8 = 0

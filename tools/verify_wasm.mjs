@@ -56,6 +56,9 @@ const BTN_DOWN = 2
 const BTN_LEFT = 4
 const BTN_RIGHT = 8
 const BTN_DASH = 16
+const BTN_ANALOG = 1 << 24 // 0x01000000: analog-move flag in CMD_INPUT `a`
+const MOVE_X_SHIFT = 8     // i8 move_x at bits 8..15
+const MOVE_Y_SHIFT = 16    // i8 move_y at bits 16..23
 
 const MODE_TITLE = 0
 const MODE_RUN = 1
@@ -692,6 +695,110 @@ section('dash edge (consumed on first tick) + DASH event')
 }
 
 // ===========================================================================
+section('analog move (CMD_INPUT bit24)')
+// Pack an analog move into CMD_INPUT `a`: bit24 flag, i8 x at bits 8..15, i8 y at bits 16..23.
+const analogA = (mx, my, extra = 0) => (BTN_ANALOG | (((mx & 0xff) << 8) >>> 0) | (((my & 0xff) << 16) >>> 0) | (extra >>> 0)) >>> 0
+function freshRun(seed = 1) {
+  const hh = openHandle()
+  input(hh, 1000, 0)
+  step(hh, 1000, CMD_START, 0, seed)
+  drainEvents(hh)
+  return hh
+}
+check('BTN_ANALOG is bit 24 (0x01000000)', BTN_ANALOG === 0x01000000)
+{
+  const hA = freshRun(101)
+  // Analog (127, 0): one tick moves at full move speed = 880 sub = 55 in 1/16 px.
+  check('INPUT analog (127,0): dirty', input(hA, 1016, analogA(127, 0)) === 1)
+  expectSnap('analog +x: x 12800 -> 12855, y unchanged', hA, { runTimeMs: 16n, player: { pxFp16: 12855, pyFp16: 7200 } })
+  check('second analog tick moves again', input(hA, 1032, analogA(127, 0)) === 1)
+  expectSnap('analog +x x2: x 12910', hA, { player: { pxFp16: 12910, pyFp16: 7200 } })
+  // Negative i8 bytes: 156 = -100 in x and y; Q10 (-726,-726) -> (-624,-624) sub.
+  check('negative analog bytes (156,156) dirty', input(hA, 1048, analogA(156, 156)) === 1)
+  expectSnap('analog (-100,-100): x 12871, y 7161', hA, { player: { pxFp16: 12871, pyFp16: 7161 } })
+  // Dir bits 0..3 are ignored while the analog flag is set.
+  check('analog (127,0) with RIGHT|DOWN pressed: dirty', input(hA, 1064, analogA(127, 0, BTN_RIGHT | BTN_DOWN)) === 1)
+  expectSnap('analog ignores dir bits: moves only +x', hA, { player: { pxFp16: 12926, pyFp16: 7161 } })
+  // Zero analog vector with the flag set: dir bits ignored, no movement.
+  check('zero analog vector with dir bits: dirty (clock ticked)', input(hA, 1080, analogA(0, 0, BTN_RIGHT | BTN_UP)) === 1)
+  expectSnap('zero analog vector: player does not move', hA, { player: { pxFp16: 12926, pyFp16: 7161 } })
+  // Bit24 clear: bytes 8..23 are ignored; the 4-bit dir behaviour is unchanged.
+  check('bit24 clear with bytes 8..23 set: dirty (clock ticked)', input(hA, 1096, ((127 << 8) | (127 << 16)) >>> 0) === 1)
+  expectSnap('bit24 clear: analog bytes ignored, no movement', hA, { player: { pxFp16: 12926, pyFp16: 7161 } })
+  check('BTN_LEFT (digital) dirty', input(hA, 1112, BTN_LEFT) === 1)
+  expectSnap('digital LEFT after analog: -55 x', hA, { player: { pxFp16: 12871, pyFp16: 7161 } })
+  ex.game_close(hA)
+}
+{
+  const hB = freshRun(102)
+  // Byte 128 = i8 -128 sign-extends; the axis vector normalises to full speed -x.
+  input(hB, 1016, analogA(128, 0))
+  expectSnap('analog byte 128 = i8 -128: moves -x at full speed (12745)', hB, { player: { pxFp16: 12745 } })
+  ex.game_close(hB)
+}
+{
+  const hC = freshRun(103)
+  input(hC, 1016, analogA(127, 127))
+  expectSnap('diagonal analog (127,127): +39/+39 (624 sub per axis)', hC, { player: { pxFp16: 12839, pyFp16: 7239 } })
+  ex.game_close(hC)
+}
+{
+  const hD = freshRun(104)
+  input(hD, 1016, analogA(100, 100))
+  expectSnap('diagonal analog (100,100) normalises to the same +39/+39', hD, { player: { pxFp16: 12839, pyFp16: 7239 } })
+  ex.game_close(hD)
+}
+{
+  // Analog bits are latched with the input across the 4 ticks of one call (+64 ms).
+  const hE = openHandle()
+  input(hE, 1000, 0)
+  step(hE, 1000, CMD_START, 0, 7)
+  drainEvents(hE)
+  check('INPUT +64 ms with analog (0,-127) dirty', input(hE, 1064, analogA(0, -127)) === 1)
+  expectSnap('4-tick analog up: run_time 64, x 12800, y 6980', hE, { runTimeMs: 64n, player: { pxFp16: 12800, pyFp16: 6980 } })
+  ex.game_close(hE)
+}
+{
+  // Dash follows the analog vector even when the aim points elsewhere.
+  const hF = freshRun(105)
+  check('analog (0,-127) + BTN_DASH with aim +x: dirty', input(hF, 1064, analogA(0, -127, BTN_DASH), 100, 0) === 1)
+  expectSnap('dash along analog up: x 12800, y 6540, cd 2152, invuln 212', hF, {
+    runTimeMs: 64n, player: { pxFp16: 12800, pyFp16: 6540, dashCdMs: 2152, invulnMs: 212, dashCharges: 0 },
+  })
+  const ev = drainEvents(hF)
+  const dashes = ev.list.filter((e) => e.type === EV.DASH)
+  check('one DASH event at the dash origin (12800, 7200)', dashes.length === 1 && dashes[0].x16 === 12800 && dashes[0].y16 === 7200)
+  ex.game_close(hF)
+}
+{
+  // Aim-relative thrust: rotate local "W" (forward, toward aim) into the aim frame.
+  const rel = (aimDx, aimDy, lx, ly) => {
+    const len = Math.hypot(aimDx, aimDy)
+    const fx = Math.round((aimDx * 1024) / len)
+    const fy = Math.round((aimDy * 1024) / len)
+    const rx = -fy
+    const ry = fx
+    const fwd = -ly
+    const wx = Math.round((fx * fwd + rx * lx) / 1024)
+    const wy = Math.round((fy * fwd + ry * lx) / 1024)
+    return [wx, wy]
+  }
+  const [wy0, wy1] = rel(0, 100, 0, -127)
+  check('aim +y, local W -> world vector (0, +127)', wy0 === 0 && wy1 === 127)
+  const hG = freshRun(106)
+  check('aim-relative W with aim +y: dirty', input(hG, 1016, analogA(wy0, wy1), 0, 100) === 1)
+  expectSnap('W with aim +y moves the player toward +y (+55)', hG, { player: { pxFp16: 12800, pyFp16: 7255 } })
+  check('W held (same a, aim kept via b=0): dirty', input(hG, 1032, analogA(wy0, wy1), 0, 0) === 1)
+  expectSnap('W held: keeps moving toward +y (+110)', hG, { player: { pxFp16: 12800, pyFp16: 7310 } })
+  ex.game_close(hG)
+  const [wx0, wx1] = rel(100, 0, 0, -127)
+  check('aim +x, local W -> world vector (+127, 0)', wx0 === 127 && wx1 === 0)
+  const hH = freshRun(107)
+  input(hH, 1016, analogA(wx0, wx1), 100, 0)
+  expectSnap('W with aim +x moves the player toward +x (+55)', hH, { player: { pxFp16: 12855, pyFp16: 7200 } })
+  ex.game_close(hH)
+}
+
 section('mode transitions via ABI: run -> dead -> title -> run, abandon, dismiss')
 {
   const hm = openHandle()

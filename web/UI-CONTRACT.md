@@ -18,13 +18,31 @@ clipped corners, tabular pixel numerals.
 - **One hostile accent:** ember `#ff5a33` (hi `#ffb066`). Enemy tint, boss bar,
   damage vignette, death summary, low-hull warnings.
 - **One resource accent:** gold `#ffcf5c`. Credits, XP, reroll count.
-- **Type:** Elv Pixels only — ElvPx10 for labels/small caps, ElvPx12 for names and
-  body lines, ElvPx14 for numerals. Set only at whole multiples of the design
-  size (10/20/30/40/60/70, 12/24, 14/28). Uppercase always. The fonts' caps are
-  taller than 1em, so `style.css` gives every stacked line its own line box
-  (1.35 / 1.4 / 1.15) — **do not add `line-height: 1` to new text**.
-  Elv Pixels has no arrows, triangles or geometric glyphs: stick to ASCII plus
-  `· × — – − … •`. (`→`, `▶`, `◈` render as tofu.)
+- **Type — two pixel-grid faces, one job each:**
+  - **Departure Mono** (`--font-ui`; OFL 1.1, © 2022–2024 Helena Zhang) is the
+    instrument face: every HUD label and number, ship card, meta row, button,
+    chip, the key strip, level-up cards, pause and summary copy, and the
+    compact dock notice. It is a pixel-grid mono built for dense UI — advance
+    0.636 em, caps 0.727 em, optically centred in any line box, crisp from
+    11 px up. Sizes in use: 11 / 12 / 14 / 16 / 20 / 24 / 28 px. **11 px is
+    the floor for UI copy; do not go smaller.** Upper-case throughout.
+  - **Elv Pixels** (`--font-display`, ElvPx10 only) is the display face, 30 px
+    and up: the VOID / LANCE logo (70 px), START RUN (30 px), and the overlay
+    headers CHOOSE AN UPGRADE / SIGNAL LOST / RUN COMPLETE (40 px) and PAUSED
+    (60 px). ElvPx12 / ElvPx14 stay registered though no CSS rule uses them:
+    `game.js` force-loads all three Elv faces at boot, draws its inline
+    start-failure box in ElvPx12, and `verify_ui.mjs` checks all three
+    families resolve.
+  - Line heights are set per rule (Departure Mono: 1.15–1.3 for single lines,
+    1.65–1.7 for the tagline and offer effects). Caps centre themselves in
+    the line box, so there are no optical `top` nudges any more — don't add
+    any for Departure Mono text.
+  - Glyphs: Departure Mono covers Latin, `· × — – − … • ° ≈ →`; ElvPx10
+    (display) has no `→ ▶ ◈` and should stay on ASCII. Keep mono-width in
+    mind: 11 px ≈ 7 px/char, 12 px ≈ 7.6, 14 px ≈ 8.9, 16 px ≈ 10.2,
+    24 px ≈ 15.3, 28 px ≈ 17.8. Helper classes for any node you add:
+    `.t-xs` (11 px), `.t-sm` (12 px), `.t-md` (14 px), `.t-lg` (16 px) — all
+    Departure Mono — and `.t-display` for ElvPx10.
 - **Motion:** restrained. One staggered reveal on the title, card lift on
   hover, a blinking low-hull label, canvas flashes/shake in the arena.
   No looping decorative animation in the DOM.
@@ -46,7 +64,9 @@ web/
   favicon.svg       cyan diamond mark (linked from <head>, served as image/svg+xml)
   content.js        window.VL_CONTENT  — every player-facing string + builders
   scene.js          window.VoidLanceScene — canvas renderer
-  fonts/            elv-pixels-10/12/14.ttf + licence
+  fonts/            departure-mono-regular.woff2/.otf + departure-mono-LICENSE.txt (SIL OFL 1.1) — UI face
+                    elv-pixels-10/12/14.ttf + elv-pixels-LICENSE.txt — display face (12/14 stay
+                    registered only because game.js force-loads them and verify_ui checks them)
   UI-CONTRACT.md    this file
   assets/           Lane B kit (ships/, lasers/, missiles/ — see §6.4)
   wasm_adapter.js   Lane D
@@ -348,8 +368,10 @@ only strictly required if you retune copy. Builders:
 | `aria.*` | `canvas`, `bossBar(name,frac)`, `levelupOffer(slot,name)`, `reroll(n)`, `vitals(hull,hullMax,shield,shieldMax)` |
 
 Voice: terse, confident, dry. HUD labels are one or two words. If you add copy,
-keep it to one line (ElvPixels is wide: ~12 px per character for ElvPx12 at
-12 px, so a 700 px card subtitle holds ~50 characters).
+keep it to one line (Departure Mono is ~7.6 px per character at 12 px and
+~8.9 px at 14 px, so a 700 px card subtitle holds ~65 characters at 14 px).
+Offer names are single-line at 24 px and hold up to 16 characters, so the
+ten upgrade names all fit; anything longer needs a shorter label.
 
 ---
 
@@ -626,8 +648,9 @@ window.addEventListener('resize', fit); window.addEventListener('orientationchan
   - a dark teal pool with faint scanlines (the viewport's radial background
     shows through);
   - a centred notice block — cyan diamond mark, `NEEDS KEYBOARD + MOUSE`
-    (ink, ElvPx12; the two halves are separate `nowrap` spans so it wraps
-    cleanly below ~360 px wide), a hairline rule, `BEST ON DESKTOP` (gold);
+    (ink, 16 px Departure Mono; the two halves are separate `nowrap` spans
+    so it still wraps cleanly on very narrow phones), a hairline rule,
+    `BEST ON DESKTOP` (gold, 14 px);
   - viewfinder corner brackets at the bottom-left/right of the dock.
   The plate is `overflow: hidden`, so in a short landscape window (where the
   stage already fills the height and the dock has zero height) it disappears

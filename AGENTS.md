@@ -17,11 +17,11 @@ Blood→wasm template).
 |---|---|
 | Build wasm → `web/voidlance.wasm` | `./build.sh` |
 | Play locally (port 8140) | `./play.sh` |
-| Sim tests (23: unit + bot battery + frame) | `blood test` |
+| Sim tests (25: unit + bot battery + frame) | `blood test` |
 | Battery printout | `blood test --show-output -k battery` |
 | Types / lints | `blood check` · `blood lint` |
-| wasm ABI verify (node, 383 checks) | `node tools/verify_wasm.mjs` |
-| Browser UI verify (headless Chromium, 195 checks) | `cd web && node verify_ui.mjs` |
+| wasm ABI verify (node, 413 checks) | `node tools/verify_wasm.mjs` |
+| Browser UI verify (headless Chromium, 208 checks) | `cd web && node verify_ui.mjs` |
 
 `blood` lives in `~/.blood/bin` (prepend to PATH if missing); `build.sh` falls
 back to it. Serve the page over HTTP, not `file://`.
@@ -41,11 +41,12 @@ back to it. Serve the page over HTTP, not `file://`.
   - `save.blood` — 512-byte snapshot v1 writer + validated reader, LE helpers.
   - `frame.blood` — `Frame` box, `frame_*` helpers, `game_*` exports (8),
     1024-byte meta blob, entity/event packing.
-  - `frame_tests.blood` — 10 ABI-level tests (meta layout, lifecycle, clock,
-    commands, snapshot layout/round-trip/rejects, entities, events, ABI
-    determinism, meta/ship flow).
-  - `voidlance_tests.blood` — 12 unit tests + the `battery` test (idle, naive,
-    kiter bots; prints per-run lines and a summary).
+  - `frame_tests.blood` — 11 ABI-level tests (meta layout, lifecycle, clock,
+    commands, analog move + aim-relative thrust, snapshot
+    layout/round-trip/rejects, entities, events, ABI determinism, meta/ship
+    flow).
+  - `voidlance_tests.blood` — 13 unit tests (incl. analog move extension) + the
+    `battery` test (idle, naive, kiter bots; prints per-run lines and a summary).
 - `web/` — `voidlance.wasm` (Lane A); `index.html`, `style.css`, `content.js`,
   `scene.js`, `fonts/` (Lane C); `game.js`, `wasm_adapter.js`, `audio.js`,
   `verify_ui.mjs` (Lane D); `assets/` (Lane B). `web/README.md` = ABI reference.
@@ -84,6 +85,15 @@ i-frames after any hit; shield regen after 2400 ms without damage at
 2 + 2/rank per second; dash 140 ms at 300% speed, 260 ms i-frames, cooldown
 2200 ms (Phantom 1430) × 0.88^Thruster; there is no separate UNLOCK command —
 `SELECT_SHIP` on a locked affordable ship buys the unlock;
+CMD_INPUT `a` bit24 = analog move (i8 move_x bits 8..15, i8 move_y bits 16..23,
+world space, normalised to full speed, dir bits 0..3 ignored; bit24 clear =
+old 4-bit behaviour; dash follows analog → dir bits → aim);
+**page controls (`game.js`): WASD/arrows are aim-relative thrust, not world
+axes** — aim = mouse world − player (default facing right), forward `f =
+normalize(aim)`, right `r = (-f.y, f.x)`, stick `lx = D−A`, `ly = W−S`, world
+thrust `f*ly + r*lx` normalised to i8 and packed as `0x01000000 | mx<<8 |
+my<<16 | dash<<4` (bit24 set every call, zero vector = idle); W always moves
+toward the mouse aim and the dash follows that thrust vector;
 auto-fire always runs at the last aim; level-up pauses the sim in mode 2; the
 wave clock stops at the wave length once the boss spawns; boss death clears
 hostiles and heals +15 hull; ABANDON emits DEATH with banked credits.

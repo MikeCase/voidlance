@@ -89,6 +89,12 @@ Plain `frame_*` helpers tested natively; `@export` fns are one-liners.
   (player-relative, any scale; 0,0 keeps previous aim). This call advances the
   clock: `acc += now - last`, run up to 4 ticks of 16 ms, keep remainder. Input
   latched for subsequent ticks (dash bit is edge-triggered: consumed on first tick).
+  **Amendment (analog move):** bit24 of `a` = analog-move-present. When set,
+  bits 8..15 = i8 move_x and bits 16..23 = i8 move_y (world-space thrust vector,
+  any scale/magnitude; the core normalises the direction and moves at full move
+  speed, ignoring bits 0..3). Bits 8..24 = 0 keeps the original 4-bit world-axis
+  behaviour. Dash direction follows the active movement vector (analog when
+  present, else dir bits, else aim). `b` is unchanged.
 - `1 CHOOSE`: `a` = offer slot 0..2 (mode 2 only).
 - `2 REROLL`: rerolls offers if rerolls > 0 (mode 2 only).
 - `3 START`: `a` = ship id (must be unlocked, else ignored), `b` = seed u32 (0 → fixed

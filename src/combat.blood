@@ -314,12 +314,40 @@ priv fn shield_regen(mut s: State) {
 }
 
 priv fn player_move(mut s: State, input: u32) {
+    // Movement vector is a Q10 world-space direction (1024 = 1.0, diagonal
+    // digital input uses 724 = 1024/sqrt(2)).
     let ix: i32 = (if (input & BTN_RIGHT) != 0 { 1 } else { 0 }) - (if (input & BTN_LEFT) != 0 { 1 } else { 0 })
     let iy: i32 = (if (input & BTN_DOWN) != 0 { 1 } else { 0 }) - (if (input & BTN_UP) != 0 { 1 } else { 0 })
-    let (mx, my) = if ix != 0 && iy != 0 { (ix * 724, iy * 724) } else { (ix * 1024, iy * 1024) }
+    let mx: i32 = 0
+    let my: i32 = 0
+    let moving = false
+    if (input & BTN_ANALOG) != 0 {
+        // Analog move (bit24): bits 8..15 = i8 move_x, bits 16..23 = i8 move_y,
+        // world-space vector of any magnitude. Bits 0..3 are ignored while the
+        // flag is set, and a zero vector means "no movement".
+        let ax = sign_i8(((input >> MOVE_X_SHIFT) & 0xFFu32).to_u8())
+        let ay = sign_i8(((input >> MOVE_Y_SHIFT) & 0xFFu32).to_u8())
+        if ax != 0 || ay != 0 {
+            let (nx, ny) = norm_q10(ax.to_i64(), ay.to_i64())
+            mx = nx
+            my = ny
+            moving = true
+        }
+    } else if ix != 0 || iy != 0 {
+        if ix != 0 && iy != 0 {
+            mx = ix * 724
+            my = iy * 724
+        } else {
+            mx = ix * 1024
+            my = iy * 1024
+        }
+        moving = true
+    }
+    // Dash direction follows the active movement vector (analog when present,
+    // else dir bits, else aim).
     if (input & BTN_DASH) != 0 && s.dash_cd_ms == 0 && s.dash_timer_ms == 0 {
-        let ddx = if ix != 0 || iy != 0 { mx } else { s.aim_x }
-        let ddy = if ix != 0 || iy != 0 { my } else { s.aim_y }
+        let ddx = if moving { mx } else { s.aim_x }
+        let ddy = if moving { my } else { s.aim_y }
         s.dash_dir_x = ddx
         s.dash_dir_y = ddy
         s.dash_timer_ms = DASH_MS
@@ -332,7 +360,7 @@ priv fn player_move(mut s: State, input: u32) {
     let (vx, vy) = if dashing {
         let ds = speed * DASH_SPEED_PCT / 100
         dir_vel(s.dash_dir_x, s.dash_dir_y, ds)
-    } else if ix != 0 || iy != 0 {
+    } else if moving {
         dir_vel(mx, my, speed)
     } else {
         (0i32, 0i32)

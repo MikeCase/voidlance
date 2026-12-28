@@ -20,6 +20,10 @@
 // Pause is page-owned: while paused the sim clock stops (clockBase is shifted
 // on resume), step() is not called, scene.draw gets dt 0 and #pause-screen is
 // shown. The wasm core only ever sees a monotonic clock.
+//
+// Controls: WASD / arrows are thrust in the aim frame (W = toward the mouse
+// aim, S = away, A/D = strafe), sent to CMD_INPUT as an analog i8 world vector
+// (bit24 flag); the dash follows the same thrust vector.
 'use strict'
 
 ;(function () {
@@ -54,6 +58,7 @@
     keys: { up: false, down: false, left: false, right: false },
     dashLatch: false,
     mouse: { has: false, x: 0, y: 0 },
+    aimVec: { x: 1, y: 0 },          // unit vector of the aim sent to the core (default facing: right)
     aimLast: 0, buttons: 0, aimPacked: 0,
     lastFrame: 0, lastSave: 0, saveDirty: false, dirtyAt: 0,
     titleSig: '', offerSig: '', summarySig: ''
@@ -597,13 +602,42 @@
   function togglePause() { if (S.paused) resume(); else pause() }
 
   // ── input ─────────────────────────────────────────────────────────────────
-  function moveButtons() {
-    let b = 0
-    if (S.keys.up) b |= BTN.UP
-    if (S.keys.down) b |= BTN.DOWN
-    if (S.keys.left) b |= BTN.LEFT
-    if (S.keys.right) b |= BTN.RIGHT
-    return b
+  // CMD_INPUT `a` word (web/README.md, CONTRACT §3 amendment):
+  //   bits 8..15  i8 move_x (world space, two's complement)
+  //   bits 16..23 i8 move_y
+  //   bit 24      0x01000000 analog-move-present (zero vector = no movement)
+  //   bit 4       dash edge (consumed on the first tick of the call)
+  // WASD / arrows are thrust in the aim frame: with forward f = aim unit and
+  // right r = (-f.y, f.x), the local stick (lx = D - A, ly = W - S) gives
+  // world thrust v = f * ly + r * lx, normalised and quantised to i8.
+  const ANALOG_FLAG = 0x01000000
+  function packAnalogI8(ax, ay) {
+    let x = Math.round(ax * 127)
+    let y = Math.round(ay * 127)
+    if (x > 127) x = 127
+    else if (x < -127) x = -127
+    if (y > 127) y = 127
+    else if (y < -127) y = -127
+    return (((x & 0xff) << 8) | ((y & 0xff) << 16)) >>> 0
+  }
+  function inputWord() {
+    let word = ANALOG_FLAG
+    const lx = (S.keys.right ? 1 : 0) - (S.keys.left ? 1 : 0)
+    const ly = (S.keys.up ? 1 : 0) - (S.keys.down ? 1 : 0)
+    if (lx !== 0 || ly !== 0) {
+      const fx = S.aimVec.x
+      const fy = S.aimVec.y
+      let vx = fx * ly - fy * lx // f * ly + r * lx  (r = (-fy, fx))
+      let vy = fy * ly + fx * lx
+      const len = Math.sqrt(vx * vx + vy * vy)
+      if (len > 0) {
+        vx /= len
+        vy /= len
+        word |= packAnalogI8(vx, vy)
+      }
+    }
+    if (S.dashLatch) word |= BTN.DASH
+    return word >>> 0
   }
 
   function packAim(dx, dy) {
@@ -628,7 +662,9 @@
     const camY = clamp(p.y - H / 2, 0, WORLD_H - H)
     const dx = camX + lx - p.x
     const dy = camY + ly - p.y
-    if (dx === 0 && dy === 0) return 0
+    if (dx === 0 && dy === 0) return 0 // core keeps its previous aim
+    const len = Math.sqrt(dx * dx + dy * dy)
+    if (len > 0) { S.aimVec.x = dx / len; S.aimVec.y = dy / len }
     const packed = packAim(dx, dy)
     S.aimLast = packed
     return packed
@@ -741,12 +777,12 @@
     const dt = S.lastFrame ? clamp(pnow - S.lastFrame, 0, 100) : 16
     S.lastFrame = pnow
     if (!S.paused) {
-      const buttons = (moveButtons() | (S.dashLatch ? BTN.DASH : 0)) >>> 0
+      const aim = aimForFrame(S.state) // refreshes S.aimVec for this frame
+      const word = inputWord()
       S.dashLatch = false
-      const aim = aimForFrame(S.state)
-      S.buttons = buttons
+      S.buttons = word
       S.aimPacked = aim
-      try { S.adapter.step(simNow(), CMD.INPUT, buttons, aim) } catch (err) { fatal(err); return }
+      try { S.adapter.step(simNow(), CMD.INPUT, word, aim) } catch (err) { fatal(err); return }
     }
     let st = null
     try { st = S.adapter.read() } catch (err) { fatal(err); return }
@@ -1039,6 +1075,7 @@
     setPaused: (v) => { if (v) pause(); else resume(); return S.paused },
     clock: () => ({ now: simNow(), clockBase: S.clockBase, paused: S.paused }),
     packAim: (dx, dy) => packAim(dx, dy),
+    lastInput: () => ({ word: S.buttons >>> 0, aim: S.aimPacked >>> 0, aimVec: { x: S.aimVec.x, y: S.aimVec.y } }),
     selectors: () => ({
       title: D.title ? D.title.hidden : null,
       levelup: D.levelup ? D.levelup.hidden : null,

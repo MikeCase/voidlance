@@ -1,13 +1,13 @@
 # VoidLance wasm ABI — byte maps, commands, adapter seam
 
 Everything in this file is implemented by `src/frame.blood` / `src/save.blood`
-and checked by `tools/verify_wasm.mjs` (383 checks). The layouts are frozen by
+and checked by `tools/verify_wasm.mjs` (413 checks). The layouts are frozen by
 `CONTRACT.md` §3; treat this as the field-by-field reference.
 
 ## Module
 
-- File: `web/voidlance.wasm` (built by `./build.sh`, 67,065 bytes,
-  sha256 `a8fcfc3bb77aa03e28e22d24a9151240ebcf8b890c09e097b54e2965c77827fd`).
+- File: `web/voidlance.wasm` (built by `./build.sh`, 67,196 bytes,
+  sha256 `6dd65806249e51f8ec3ec7a8fa9af614ecc173a7abb8be568b9a1fa38280cbd0`).
 - Imports: **none** (instantiate with `WebAssembly.instantiate(bytes, {})`).
 - Exports: `memory`, `__wasm_call_ctors`, `blood_alloc`, `blood_free`,
   `__blood_last_trap_ptr`, plus the eight `game_*` entry points below.
@@ -43,9 +43,38 @@ The first call on a handle after `game_open`/`game_load` only anchors
 bit3 right, bit4 dash edge); `b` = packed aim, low 16 bits = i16 dx, high 16
 bits = i16 dy (player-relative, any scale; `(0,0)` keeps previous aim).
 
+`a` bit layout (CONTRACT §3 amendment — analog move):
+
+| bits | meaning |
+|---|---|
+| 0..3 | dir bits: 0 up, 1 down, 2 left, 3 right (world-axis, used only when bit24 is clear) |
+| 4 | dash edge (consumed on the first tick of the call) |
+| 8..15 | analog move: i8 `move_x` (two's complement, world space, any magnitude) |
+| 16..23 | analog move: i8 `move_y` (two's complement, world space, any magnitude) |
+| 24 | analog-move-present flag (`0x01000000`) |
+| 25..31 | ignored |
+
+- **Analog move** (bit24 set): the core sign-extends the i8 `move_x`/`move_y`
+  bytes, normalises them with the same integer `isqrt`/Q10 direction used for
+  aim, and moves the player at full move speed along that world-space vector.
+  A zero vector means "no movement". While bit24 is set, dir bits 0..3 are
+  ignored entirely. **Bit24 clear** ignores bytes 8..23 and keeps the 4-bit
+  world-axis behaviour unchanged.
+- **Dash direction** follows the active movement vector: analog (bit24 set and
+  vector non-zero), else dir bits, else aim.
+- Pack example (JS): `a = 0x01000000 | ((mx & 0xff) << 8) | ((my & 0xff) << 16)`
+  for `mx, my ∈ [-128, 127]`; e.g. `mx = -100` → byte `156`. An axis vector
+  moves at full speed regardless of magnitude; diagonals normalise to
+  `726/726` Q10 (≈ 0.707 per axis).
+- Aim-relative controls are page-side: with aim `f` (Q10 unit, from `b`), right
+  `r = (-fy, fx)`, and local stick `(lx, ly)` (local `+x` = strafe right,
+  local `-y` = "W" = forward toward aim), world thrust is
+  `f * (-ly) + r * lx`, packed into the analog bytes above. E.g. aim +y with
+  W → `(0, 127)` moves toward +y; aim +x with W → `(127, 0)`.
 - `if now_ms > last_ms { acc += now_ms - last_ms; last_ms = now_ms }`
   (delta clamped to 1,000,000 ms; `acc` clamped to 1,000,000 ms).
-- Latches `a` and aim, then runs `while acc >= 16 && ticks < 4 { tick; acc -= 16 }`.
+- Latches the whole `a` word (dir bits, dash edge, analog bytes/flag) and aim,
+  then runs `while acc >= 16 && ticks < 4 { tick; acc -= 16 }`.
   If `acc >= 16` after 4 ticks it is reduced to `acc % 16` (the remainder).
   A sub-tick remainder is kept across INPUT calls.
 - The dash bit is an edge consumed on the **first tick** of the call (if the
@@ -373,6 +402,20 @@ contract's `State` shape (`CONTRACT.md` §4):
   draws with `dtMs = 0`, keeps the HUD and shows `#pause-screen` (the level-up
   overlay is hidden while paused; it returns on resume). Hotkeys follow
   UI-CONTRACT §7.2; `visibilitychange` (hidden) auto-pauses and persists.
+- **Input packing / aim-relative thrust (`game.js`)**: every frame `game.js`
+  derives the aim vector from the mouse (`aimWorld - player`, camera clamped
+  `0..320 × 0..180`; last aim kept when the mouse has not moved; JS default
+  `(1, 0)` = the core's default facing) and sends it as `b`. WASD / arrows are
+  thrust in that aim frame: `lx = D − A`, `ly = W − S` (W = forward toward the
+  aim), right `r = (-f.y, f.x)` with `f = normalize(aim)`, world thrust
+  `v = f*ly + r*lx`, normalised and quantised to i8 (`round(v*127)`, clamped
+  ±127). `CMD_INPUT a = 0x01000000 | ((mx & 0xff) << 8) | ((my & 0xff) << 16)
+  | (dashEdge ? 16 : 0) >>> 0` — bit24 is set on every call (zero vector = no
+  movement, so the core falls back to the aim for a keyless dash). Examples:
+  aim +x, W → `mx=127,my=0` (+x); aim −y, W → `my=-127 (0x81)`; aim +x, D →
+  `my=127` (+y strafe); W+A at 45° → `(±90, ±90)`. Dash direction therefore
+  follows the thrust vector (core: analog → dir bits → aim). `lastInput()` on
+  `__voidlance` exposes `{ word, aim, aimVec }` for the verifier.
 - **Save**: `localStorage['voidlance.save.v1']` = `{"b64":"<512 snapshot bytes>"}`
   (the single key `b64`; no meta wrapper, no audio state). Written on the 2 s
   autosave tick, ~150 ms after a state-changing command / mode transition, and
@@ -386,11 +429,14 @@ contract's `State` shape (`CONTRACT.md` §4):
 - **Test surface** (`window.__voidlance`): `adapter`, `scene`, `audio`,
   `ready()`, `error()`, `dev()`, `getState()`, `getConstants()`, `refresh()`,
   `dom()`, `rects()`, `sceneInfo()`, `audioEvents()`, `audioState()`,
-  `envelope()`, `persist()`, `paused()`, `setPaused(v)`, `clock()`, `packAim()`.
-- **`verify_ui.mjs`** (195 checks, headless Chromium via the cached Playwright
+  `envelope()`, `persist()`, `paused()`, `setPaused(v)`, `clock()`, `packAim()`,
+  `lastInput()`.
+- **`verify_ui.mjs`** (208 checks, headless Chromium via the cached Playwright
   loader + `python3 -m http.server`): static assets, fresh boot, audio (18
-  hooks, throttle, mute, persistence), live play (start/HUD/movement/dash/mouse
-  aim + kills/pause freeze/abandon/retry/title), title shop (meta buy, ship
+  hooks, throttle, mute, persistence), live play (start/HUD, aim-frame thrust
+  for WASD/arrows in both aim directions + i8 packing bytes + normalised
+  diagonal + dash along the thrust vector, mouse aim + kills/pause
+  freeze/abandon/retry/title), title shop (meta buy, ship
   unlock/select, launch with selected ship, reload), `?dev=levelup` (click,
   keyboard, reroll key + button), `?dev=title|combat|boss|dead|victory`,
   autosave + mid-run reload + low-hull classes + bad envelopes, missing-wasm
