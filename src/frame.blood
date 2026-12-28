@@ -1,0 +1,505 @@
+/// WebAssembly-facing wrapper over the VoidLance simulation (CONTRACT.md §3).
+///
+/// Handles are `std.hot` box ids holding a `Frame` (the simulation, the wall
+/// clock anchor, the tick accumulator and the latched input). Every entry
+/// point takes the handle with `try_box_take` and puts it back under a `defer`,
+/// so a stale, foreign or closed handle simply answers 0 without trapping. No
+/// strings cross the boundary: scalars and caller-owned `[u8]` buffers only.
+///
+/// Each `@export` is a one-line forward to a plain `pub fn frame_*`, because
+/// Blood only lets `@export` functions be called from test bodies; the native
+/// tests exercise the plain functions and node exercises the exports.
+namespace voidlance
+
+/// Bytes in the fixed `game_meta` record (see `frame_meta` for the map).
+pub const META_BYTES: u64 = 1024
+
+/// Version tag written at offset 0 of the meta record and snapshot.
+pub const META_VERSION: u32 = 1
+
+/// Status flag: bit 0 set when the call changed simulation state.
+pub const STATUS_DIRTY: u32 = 1
+
+/// Boxed frame: the simulation plus clock/input latching for `game_step`.
+pub struct Frame {
+    pub s: State
+    pub last_ms: u64
+    pub acc_ms: u32
+    pub input: u32
+    pub anchored: bool
+}
+
+/// Snapshot-facing projection of State used for dirty detection (same fields
+/// as the 512-byte snapshot except the live enemy count).
+@derive(Eq)
+pub struct Watch {
+    pub mode: u32
+    pub sector: u32
+    pub ship_class: u32
+    pub run_time_ms: u64
+    pub sector_time_ms: u64
+    pub kills: u32
+    pub level: u32
+    pub xp: u32
+    pub xp_next: u32
+    pub credits_earned: u32
+    pub pending_levels: u32
+    pub rerolls: u32
+    pub flags: u32
+    pub boss_hp: i32
+    pub boss_max_hp: i32
+    pub meta_credits: u64
+    pub meta_ranks: u32
+    pub ships_unlocked: u32
+    pub ship_selected: u32
+    pub runs: u32
+    pub wins: u32
+    pub best_sector: u32
+    pub meta_bosses: u32
+    pub best_time_ms: u64
+    pub total_kills: u64
+    pub lifetime_credits: u64
+    pub last_kills: u32
+    pub last_sector: u32
+    pub last_credits: u32
+    pub last_victory: u32
+    pub last_time_ms: u64
+    pub last_level: u32
+    pub last_bosses: u32
+    pub px: i32
+    pub py: i32
+    pub hull: i32
+    pub hull_max: i32
+    pub shield: i32
+    pub shield_max: i32
+    pub dash_cd_ms: u32
+    pub dash_cd_max_ms: u32
+    pub invuln_ms: u32
+    pub fire_cd_ms: u32
+    pub upgrades: [u32; 10]
+    pub offers: [u32; 3]
+    pub seed: u32
+    pub run_ship: u32
+    pub dash_charges: u32
+}
+
+priv fn watch(s: State) -> Watch {
+    Watch {
+        mode: s.mode,
+        sector: s.sector,
+        ship_class: s.ship_class,
+        run_time_ms: s.run_time_ms,
+        sector_time_ms: s.sector_time_ms,
+        kills: s.kills,
+        level: s.level,
+        xp: s.xp,
+        xp_next: s.xp_next,
+        credits_earned: s.credits_earned,
+        pending_levels: s.pending_levels,
+        rerolls: s.rerolls,
+        flags: s.flags,
+        boss_hp: s.boss_hp,
+        boss_max_hp: s.boss_max_hp,
+        meta_credits: s.meta_credits,
+        meta_ranks: s.meta_ranks,
+        ships_unlocked: s.ships_unlocked,
+        ship_selected: s.ship_selected,
+        runs: s.runs,
+        wins: s.wins,
+        best_sector: s.best_sector,
+        meta_bosses: s.meta_bosses,
+        best_time_ms: s.best_time_ms,
+        total_kills: s.total_kills,
+        lifetime_credits: s.lifetime_credits,
+        last_kills: s.last_kills,
+        last_sector: s.last_sector,
+        last_credits: s.last_credits,
+        last_victory: s.last_victory,
+        last_time_ms: s.last_time_ms,
+        last_level: s.last_level,
+        last_bosses: s.last_bosses,
+        px: s.px,
+        py: s.py,
+        hull: s.hull,
+        hull_max: s.hull_max,
+        shield: s.shield,
+        shield_max: s.shield_max,
+        dash_cd_ms: s.dash_cd_ms,
+        dash_cd_max_ms: s.dash_cd_max_ms,
+        invuln_ms: s.invuln_ms,
+        fire_cd_ms: s.fire_cd_ms,
+        upgrades: s.upgrades,
+        offers: s.offers,
+        seed: s.seed,
+        run_ship: s.run_ship,
+        dash_charges: s.dash_charges,
+    }
+}
+
+/// Allocates a fresh frame. Returns the non-zero handle.
+pub fn frame_open() -> u64 {
+    std.hot.box_new<Frame>(Frame { s: State.new(), last_ms: 0u64, acc_ms: 0u32, input: 0u32, anchored: false })
+}
+
+/// Advances the simulation to `now_ms` and applies one command (CONTRACT.md
+/// §3). First step after open/load anchors the clock without ticking. CMD_INPUT
+/// advances the clock (up to 4 ticks of 16 ms, remainder kept, overflow
+/// dropped), latches buttons and aim, and consumes the dash edge on the first
+/// tick. Every other command sets `last_ms = max(last_ms, now_ms)`, clears the
+/// accumulator and applies without ticking. Returns bit0 = 1 when simulation
+/// state changed, 0 otherwise (or for an invalid handle).
+pub fn frame_step(handle: u64, now_ms: u64, cmd: u32, a: u32, b: u32) -> u32 {
+    let .Some(f) = std.hot.try_box_take<Frame>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Frame>(handle, move f) }
+    let before = watch(f.s)
+    if !f.anchored {
+        f.anchored = true
+        f.last_ms = now_ms
+    }
+    if cmd == CMD_INPUT {
+        if now_ms > f.last_ms {
+            let delta = now_ms - f.last_ms
+            let add = if delta > 1000000u64 { 1000000u32 } else { delta.to_u32() }
+            let total = f.acc_ms + add
+            f.acc_ms = if total > 1000000u32 { 1000000u32 } else { total }
+            f.last_ms = now_ms
+        }
+        f.input = a
+        if b != 0 { apply_aim_packed(mut f.s, b) }
+        let ticks: u32 = 0
+        while f.acc_ms >= TICK_MS && ticks < MAX_CATCHUP {
+            f.acc_ms -= TICK_MS
+            tick(mut f.s, f.input)
+            f.input &= ~BTN_DASH
+            ticks += 1
+        }
+        if f.acc_ms >= TICK_MS {
+            f.acc_ms = f.acc_ms % TICK_MS
+        }
+    } else {
+        if now_ms > f.last_ms { f.last_ms = now_ms }
+        f.acc_ms = 0
+        match cmd {
+            CMD_CHOOSE => { let _ = choose_offer(mut f.s, a) }
+            CMD_REROLL => { let _ = reroll_offers(mut f.s) }
+            CMD_START => { let _ = start_run(mut f.s, a, b) }
+            CMD_BUY_META => { let _ = purchase_meta(mut f.s, a) }
+            CMD_SELECT_SHIP => { let _ = select_ship(mut f.s, a) }
+            CMD_ABANDON => { let _ = abandon_run(mut f.s) }
+            CMD_DISMISS => { let _ = dismiss_run(mut f.s) }
+            _ => {}
+        }
+    }
+    let after = watch(f.s)
+    if before != after { STATUS_DIRTY } else { 0u32 }
+}
+
+/// Writes the 512-byte snapshot v1 into `out`. Returns 512, or 0 for an
+/// invalid handle or a buffer shorter than 512.
+pub fn frame_read(handle: u64, mut out: [u8]) -> u32 {
+    if out.len() < SNAPSHOT_BYTES { return 0u32 }
+    let .Some(f) = std.hot.try_box_take<Frame>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Frame>(handle, move f) }
+    write_snapshot(f.s, mut out)
+}
+
+/// Restores a validated snapshot v1. `elapsed_ms` is ignored (no offline
+/// progress). On success the clock anchor is reset so the next step re-anchors.
+/// A rejected snapshot leaves the frame untouched and returns 0, as does an
+/// invalid handle.
+pub fn frame_load(handle: u64, saved: [u8], elapsed_ms: u64) -> u32 {
+    let _ = elapsed_ms
+    let .Some(f) = std.hot.try_box_take<Frame>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Frame>(handle, move f) }
+    let .Some(loaded) = read_snapshot(saved) else { return 0u32 }
+    f.s = loaded
+    f.last_ms = 0u64
+    f.acc_ms = 0u32
+    f.input = 0u32
+    f.anchored = false
+    1u32
+}
+
+/// Writes the fixed 1024-byte little-endian `game_meta` record (CONTRACT.md
+/// §3). Returns 1024, or 0 if `out.len() < 1024`.
+///
+/// Header, 16 x u32 (offsets 0..64):
+///   0 version=1, 4 upgrade_count=10, 8 meta_upgrade_count=7, 12 ship_count=3,
+///   16 enemy_count=4, 20 sector_count=3, 24 offer_count=3,
+///   28 entity_record_bytes=16, 32 event_record_bytes=12, 36 snapshot_bytes=512,
+///   40 max_entities=256, 44 max_events=64, 48 tick_ms=16, 52 max_catchup_ticks=4,
+///   56 event_type_count=19, 60 meta_bytes=1024.
+/// Upgrade table at 64: 10 x 16 B {u32 id, u32 max_rank, u32 0, u32 0}.
+/// Meta-upgrade table at 224: 7 x 32 B {u32 id, u32 max_rank, u32 cost[5], u32 0}
+///   (unused cost slots = 0xFFFFFFFF).
+/// Ship table at 448: 3 x 32 B {u32 id, u32 unlock_cost, i32 hull, i32 shield,
+///   i32 speed_pct, i32 dmg_pct, i32 fire_pct, u32 flags}.
+/// Enemy table at 544: 4 x 32 B {u32 id, u32 hp, u32 xp, u32 radius_px,
+///   u32 contact_damage, u32 speed_px_s, u32 fire_interval_ms, u32 bullet_damage}.
+/// Sector table at 672: 3 x 16 B {u32 sector, u32 wave_ms, u32 boss_hp,
+///   u32 credits_bonus}.
+/// Remaining bytes zero.
+pub fn frame_meta(mut out: [u8]) -> u32 {
+    if out.len() < META_BYTES { return 0u32 }
+    let i: u64 = 0
+    while i < META_BYTES {
+        out[i] = 0u8
+        i += 1
+    }
+    // Header.
+    put_u32(mut out, 0, META_VERSION)
+    put_u32(mut out, 4, UPGRADE_COUNT)
+    put_u32(mut out, 8, META_UPGRADE_COUNT)
+    put_u32(mut out, 12, SHIP_COUNT)
+    put_u32(mut out, 16, ENEMY_KINDS)
+    put_u32(mut out, 20, SECTOR_COUNT)
+    put_u32(mut out, 24, OFFER_COUNT)
+    put_u32(mut out, 28, ENTITY_RECORD_BYTES)
+    put_u32(mut out, 32, EVENT_RECORD_BYTES)
+    put_u32(mut out, 36, SNAPSHOT_BYTES.to_u32())
+    put_u32(mut out, 40, MAX_ENTITIES)
+    put_u32(mut out, 44, MAX_EVENTS)
+    put_u32(mut out, 48, TICK_MS)
+    put_u32(mut out, 52, MAX_CATCHUP)
+    put_u32(mut out, 56, EVENT_TYPE_COUNT)
+    put_u32(mut out, 60, META_BYTES.to_u32())
+
+    // Upgrade table (in-run), 10 x 16 B.
+    for id in 0..UPGRADE_COUNT {
+        let at = 64u64 + id.to_u64() * 16u64
+        put_u32(mut out, at, id)
+        put_u32(mut out, at + 4, upgrade_max_rank(id))
+        put_u32(mut out, at + 8, 0)
+        put_u32(mut out, at + 12, 0)
+    }
+    // Meta-upgrade table, 7 x 32 B.
+    for id in 0..META_UPGRADE_COUNT {
+        let at = 224u64 + id.to_u64() * 32u64
+        put_u32(mut out, at, id)
+        put_u32(mut out, at + 4, meta_max_rank(id))
+        for r in 0..5u32 {
+            let cost = if r < meta_max_rank(id) { meta_cost(id, r) } else { 0xFFFFFFFFu32 }
+            put_u32(mut out, at + 8 + r.to_u64() * 4, cost)
+        }
+        put_u32(mut out, at + 28, 0)
+    }
+    // Ship table, 3 x 32 B.
+    for id in 0..SHIP_COUNT {
+        let at = 448u64 + id.to_u64() * 32u64
+        put_u32(mut out, at, id)
+        put_u32(mut out, at + 4, ship_unlock_cost(id))
+        put_u32(mut out, at + 8, ship_hull(id).to_u32())
+        put_u32(mut out, at + 12, ship_shield(id).to_u32())
+        put_u32(mut out, at + 16, ship_speed_pct(id).to_u32())
+        put_u32(mut out, at + 20, ship_dmg_pct(id).to_u32())
+        put_u32(mut out, at + 24, ship_fire_pct(id).to_u32())
+        put_u32(mut out, at + 28, 0)
+    }
+    // Enemy table, 4 x 32 B.
+    for kind in 0..ENEMY_KINDS {
+        let at = 544u64 + kind.to_u64() * 32u64
+        put_u32(mut out, at, kind)
+        put_u32(mut out, at + 4, enemy_hp_for(kind, 1).to_u32())
+        put_u32(mut out, at + 8, enemy_xp(kind))
+        put_u32(mut out, at + 12, enemy_radius_px(kind).to_u32())
+        put_u32(mut out, at + 16, enemy_contact(kind).to_u32())
+        put_u32(mut out, at + 20, enemy_speed_px_s(kind).to_u32())
+        put_u32(mut out, at + 24, enemy_fire_ms(kind))
+        put_u32(mut out, at + 28, enemy_bullet_damage(kind).to_u32())
+    }
+    // Sector table, 3 x 16 B.
+    for idx in 0..SECTOR_COUNT {
+        let sector = idx + 1
+        let at = 672u64 + idx.to_u64() * 16u64
+        put_u32(mut out, at, sector)
+        put_u32(mut out, at + 4, sector_wave_ms(sector).to_u32())
+        put_u32(mut out, at + 8, sector_boss_hp(sector).to_u32())
+        put_u32(mut out, at + 12, sector_credit_bonus(sector))
+    }
+    META_BYTES.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Entities: u32 count, u32 cap(256), then count x 16 B records in order
+// player, enemies, player bullets, enemy bullets, xp orbs, missiles.
+// ---------------------------------------------------------------------------
+
+priv fn put_entity(mut out: [u8], at: u64, kind: u8, sub: u8, flags: u8, hp_pct: u8,
+    x: i32, y: i32, vx: i32, vy: i32, hp: i32, max_hp: i32) {
+    out[at] = kind
+    out[at + 1] = sub
+    out[at + 2] = flags
+    out[at + 3] = hp_pct
+    put_u16(mut out, at + 4, clamp_i16(to_fp16(x)).to_u16())
+    put_u16(mut out, at + 6, clamp_i16(to_fp16(y)).to_u16())
+    put_u16(mut out, at + 8, clamp_i16(to_fp16(vx)).to_u16())
+    put_u16(mut out, at + 10, clamp_i16(to_fp16(vy)).to_u16())
+    put_u16(mut out, at + 12, clamp_i16(hp).to_u16())
+    put_u16(mut out, at + 14, clamp_i16(max_hp).to_u16())
+}
+
+priv fn entity_count(s: State) -> u32 {
+    let n: u32 = 1
+    for i in 0..MAX_ENEMIES { if s.enemies[i.to_u64()].alive != 0 && n < MAX_ENTITIES { n += 1 } }
+    for i in 0..MAX_PBULLETS { if s.pbullets[i.to_u64()].alive != 0 && n < MAX_ENTITIES { n += 1 } }
+    for i in 0..MAX_EBULLETS { if s.ebullets[i.to_u64()].alive != 0 && n < MAX_ENTITIES { n += 1 } }
+    for i in 0..MAX_ORBS { if s.orbs[i.to_u64()].alive != 0 && n < MAX_ENTITIES { n += 1 } }
+    for i in 0..MAX_MISSILES { if s.missiles[i.to_u64()].alive != 0 && n < MAX_ENTITIES { n += 1 } }
+    n
+}
+
+/// Writes the entity snapshot into `out`: `u32 count, u32 cap(256)`, then
+/// `count x 16 B` records in packing order (player, enemies, player bullets,
+/// enemy bullets, xp orbs, missiles). Returns `8 + count*16`, or 0 if
+/// `out.len() < 8`, the handle is invalid, or `out.len() < 8 + count*16`.
+pub fn frame_entities(handle: u64, mut out: [u8]) -> u32 {
+    if out.len() < 8 { return 0u32 }
+    let .Some(f) = std.hot.try_box_take<Frame>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Frame>(handle, move f) }
+    let count = entity_count(f.s)
+    let need = 8u64 + count.to_u64() * 16u64
+    if out.len() < need { return 0u32 }
+    put_u32(mut out, 0, count)
+    put_u32(mut out, 4, MAX_ENTITIES)
+    let at: u64 = 8
+    // Player.
+    let pflag: u8 = if f.s.invuln_ms > 0 || f.s.dash_timer_ms > 0 { 1 } else { 0 }
+    let ppct: u8 = if f.s.shield_max > 0 { clamp_u8(f.s.shield * 255 / f.s.shield_max) } else { 0 }
+    put_entity(mut out, at, KIND_PLAYER, f.s.ship_class.to_u8(), pflag, ppct,
+        f.s.px, f.s.py, f.s.pvx, f.s.pvy, f.s.hull, f.s.hull_max)
+    at += 16
+    // Enemies.
+    for i in 0..MAX_ENEMIES {
+        if at < need {
+            let e = f.s.enemies[i.to_u64()]
+            if e.alive != 0 {
+                let fl: u8 = 0
+                if e.flash_ms > 0 { fl |= 1u8 }
+                if e.kind == EN_BOSS.to_u8() && e.hp * 2 < e.max_hp { fl |= 4u8 }
+                let pct: u8 = if e.max_hp > 0 { clamp_u8(e.hp * 255 / e.max_hp) } else { 0 }
+                put_entity(mut out, at, KIND_ENEMY, e.kind, fl, pct, e.x, e.y, e.vx, e.vy, e.hp, e.max_hp)
+                at += 16
+            }
+        }
+    }
+    // Player bullets.
+    for i in 0..MAX_PBULLETS {
+        if at < need {
+            let b = f.s.pbullets[i.to_u64()]
+            if b.alive != 0 {
+                put_entity(mut out, at, KIND_PBULLET, b.sub, 0, 255, b.x, b.y, b.vx, b.vy, b.dmg, 0)
+                at += 16
+            }
+        }
+    }
+    // Enemy bullets.
+    for i in 0..MAX_EBULLETS {
+        if at < need {
+            let b = f.s.ebullets[i.to_u64()]
+            if b.alive != 0 {
+                put_entity(mut out, at, KIND_EBULLET, b.sub, 0, 255, b.x, b.y, b.vx, b.vy, b.dmg, 0)
+                at += 16
+            }
+        }
+    }
+    // XP orbs (max_hp field = xp value).
+    for i in 0..MAX_ORBS {
+        if at < need {
+            let o = f.s.orbs[i.to_u64()]
+            if o.alive != 0 {
+                put_entity(mut out, at, KIND_ORB, o.sub, 0, 255, o.x, o.y, o.vx, o.vy, 0, o.xp.to_i32())
+                at += 16
+            }
+        }
+    }
+    // Missiles.
+    for i in 0..MAX_MISSILES {
+        if at < need {
+            let m = f.s.missiles[i.to_u64()]
+            if m.alive != 0 {
+                put_entity(mut out, at, KIND_MISSILE, 0, 0, 255, m.x, m.y, m.vx, m.vy, m.dmg, 0)
+                at += 16
+            }
+        }
+    }
+    need.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Events: u32 count, then count x 12 B {u8 type, u8 a, u16 b, i16 x, i16 y,
+// u32 c}; reading drains the queue.
+// ---------------------------------------------------------------------------
+
+pub fn frame_events(handle: u64, mut out: [u8]) -> u32 {
+    if out.len() < 4 { return 0u32 }
+    let .Some(f) = std.hot.try_box_take<Frame>(handle) else { return 0u32 }
+    defer { std.hot.box_put<Frame>(handle, move f) }
+    let count = f.s.ev_count
+    let need = 4u64 + count.to_u64() * 12u64
+    if out.len() < need { return 0u32 }
+    put_u32(mut out, 0, count)
+    for i in 0..count {
+        let idx = ((f.s.ev_head + i) % MAX_EVENTS).to_u64()
+        let ev = f.s.evs[idx]
+        let at = 4u64 + i.to_u64() * 12u64
+        out[at] = ev.ty
+        out[at + 1] = ev.a
+        put_u16(mut out, at + 2, ev.b)
+        put_u16(mut out, at + 4, ev.x.to_u16())
+        put_u16(mut out, at + 6, ev.y.to_u16())
+        put_u32(mut out, at + 8, ev.c)
+    }
+    f.s.ev_head = 0
+    f.s.ev_count = 0
+    need.to_u32()
+}
+
+/// Destroys the boxed frame. Returns 1 when dropped, 0 for an invalid handle
+/// (including a double close).
+pub fn frame_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Frame>(handle) { 1u32 } else { 0u32 }
+}
+
+// ---------------------------------------------------------------------------
+// WebAssembly exports (thin forwards; see the module comment).
+// ---------------------------------------------------------------------------
+
+@export("game_open")
+pub fn game_open() -> u64 {
+    frame_open()
+}
+
+@export("game_close")
+pub fn game_close(handle: u64) -> u32 {
+    frame_close(handle)
+}
+
+@export("game_step")
+pub fn game_step(handle: u64, now_ms: u64, cmd: u32, a: u32, b: u32) -> u32 {
+    frame_step(handle, now_ms, cmd, a, b)
+}
+
+@export("game_read")
+pub fn game_read(handle: u64, mut out: [u8]) -> u32 {
+    frame_read(handle, mut out)
+}
+
+@export("game_load")
+pub fn game_load(handle: u64, saved: [u8], elapsed_ms: u64) -> u32 {
+    frame_load(handle, saved, elapsed_ms)
+}
+
+@export("game_meta")
+pub fn game_meta(mut out: [u8]) -> u32 {
+    frame_meta(mut out)
+}
+
+@export("game_entities")
+pub fn game_entities(handle: u64, mut out: [u8]) -> u32 {
+    frame_entities(handle, mut out)
+}
+
+@export("game_events")
+pub fn game_events(handle: u64, mut out: [u8]) -> u32 {
+    frame_events(handle, mut out)
+}

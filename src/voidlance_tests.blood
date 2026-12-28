@@ -1,0 +1,1338 @@
+namespace voidlance
+
+// ---------------------------------------------------------------------------
+// Unit tests + scripted-input bot battery for the VoidLance core.
+// The battery drives real `tick`s through the real input latch
+// (`apply_aim_packed`) and the real offer commands.
+// ---------------------------------------------------------------------------
+
+pub const BOT_IDLE: u32 = 0
+pub const BOT_NAIVE: u32 = 1
+pub const BOT_KITER: u32 = 2
+
+@derive(Copy, Eq)
+pub struct BotResult {
+    pub mode: u32
+    pub time_ms: u64
+    pub sector: u32
+    pub max_sector: u32
+    pub level: u32
+    pub kills: u32
+    pub credits: u32
+    pub hull: i32
+}
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+priv fn pack_aim_px(dx: i32, dy: i32) -> u32 {
+    let ax: u16 = clamp_i16(dx).to_u16()
+    let ay: u16 = clamp_i16(dy).to_u16()
+    ax.to_u32() | (ay.to_u32() << 16)
+}
+
+priv fn fresh_run(seed: u32) -> State {
+    let s = State.new()
+    let ok = start_run(mut s, 0u32, seed)
+    assert ok
+    s
+}
+
+pub fn snap_bytes(s: State) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(SNAPSHOT_BYTES, 0u8)
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, SNAPSHOT_BYTES)
+    assert write_snapshot(s, mut buf) == SNAPSHOT_BYTES.to_u32()
+    v
+}
+
+priv fn ev_at(s: State, i: u32) -> Ev {
+    let idx = ((s.ev_head + i) % MAX_EVENTS).to_u64()
+    s.evs[idx]
+}
+
+priv fn count_ev(s: State, ty: u8) -> u32 {
+    let n: u32 = 0
+    for i in 0..s.ev_count {
+        if ev_at(s, i).ty == ty { n += 1 }
+    }
+    n
+}
+
+priv fn find_ev(s: State, ty: u8) -> (bool, Ev) {
+    for i in 0..s.ev_count {
+        let e = ev_at(s, i)
+        if e.ty == ty { return (true, e) }
+    }
+    (false, zero_ev())
+}
+
+priv fn offers_valid(s: State) -> bool {
+    let seen: u32 = 0
+    for k in 0..OFFER_COUNT {
+        let v = s.offers[k.to_u64()]
+        if v > UPGRADE_COUNT { return false }
+        if v > 0 {
+            let id = v - 1
+            let bit = 1u32 << id
+            if (seen & bit) != 0 { return false }
+            seen |= bit
+            if s.upgrades[id.to_u64()] >= upgrade_max_rank(id) { return false }
+        }
+    }
+    true
+}
+
+priv fn count_pb(s: State) -> u32 {
+    let n: u32 = 0
+    for i in 0..MAX_PBULLETS { if s.pbullets[i.to_u64()].alive != 0 { n += 1 } }
+    n
+}
+
+priv fn count_pb_sub(s: State, sub: u8) -> u32 {
+    let n: u32 = 0
+    for i in 0..MAX_PBULLETS {
+        let b = s.pbullets[i.to_u64()]
+        if b.alive != 0 && b.sub == sub { n += 1 }
+    }
+    n
+}
+
+priv fn count_eb_sub(s: State, sub: u8) -> u32 {
+    let n: u32 = 0
+    for i in 0..MAX_EBULLETS {
+        let b = s.ebullets[i.to_u64()]
+        if b.alive != 0 && b.sub == sub { n += 1 }
+    }
+    n
+}
+
+priv fn count_eb(s: State) -> u32 {
+    let n: u32 = 0
+    for i in 0..MAX_EBULLETS { if s.ebullets[i.to_u64()].alive != 0 { n += 1 } }
+    n
+}
+
+priv fn first_eb_sub(s: State, sub: u8) -> EBullet {
+    for i in 0..MAX_EBULLETS {
+        let b = s.ebullets[i.to_u64()]
+        if b.alive != 0 && b.sub == sub { return b }
+    }
+    zero_ebullet()
+}
+
+priv fn alive_enemy_index(s: State, kind: u32) -> i32 {
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 && e.kind == kind.to_u8() { return i.to_i32() }
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Kiter bot + battery runners
+// ---------------------------------------------------------------------------
+
+priv fn nearest_idx(s: State) -> i32 {
+    let best: i32 = -1
+    let best_d: i64 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 {
+            let d = dist2(e.x, e.y, s.px, s.py)
+            if best < 0 || d < best_d {
+                best = i.to_i32()
+                best_d = d
+            }
+        }
+    }
+    best
+}
+
+priv fn upgrade_weight(id: u32) -> i32 {
+    match id {
+        0 => 100,
+        3 => 95,
+        2 => 80,
+        4 => 75,
+        1 => 70,
+        6 => 62,
+        5 => 55,
+        7 => 52,
+        8 => 46,
+        _ => 30,
+    }
+}
+
+/// Picks the best offered upgrade (or rerolls a poor set while rerolls last).
+priv fn bot_choose(mut s: State, policy: u32) {
+    if s.mode != MODE_LEVEL_UP { return }
+    if policy == BOT_IDLE || policy == BOT_NAIVE {
+        let _ = choose_offer(mut s, 0)
+        return
+    }
+    let best_slot: u32 = 0
+    let best_w: i32 = -1
+    for slot in 0..OFFER_COUNT {
+        let v = s.offers[slot.to_u64()]
+        if v > 0 && v <= UPGRADE_COUNT {
+            let w = upgrade_weight(v - 1)
+            if w > best_w {
+                best_w = w
+                best_slot = slot
+            }
+        }
+    }
+    if best_w < 70 && s.rerolls > 0 {
+        if reroll_offers(mut s) { return }
+    }
+    let _ = choose_offer(mut s, best_slot)
+}
+
+/// Computes (buttons, aim_dx, aim_dy) for the kiter: aim at the nearest enemy,
+/// flee nearby enemies and incoming bullets, stay off the walls, dash on danger.
+priv fn kiter_input(s: State) -> (u32, i32, i32) {
+    let ni = nearest_idx(s)
+    let adx: i32 = 0
+    let ady: i32 = 0
+    let near_d: i64 = 1000000000000
+    let near_x: i32 = 0
+    let near_y: i32 = 0
+    if ni >= 0 {
+        let e = s.enemies[ni.to_u64()]
+        adx = e.x - s.px
+        ady = e.y - s.py
+        near_d = dist2(e.x, e.y, s.px, s.py)
+        near_x = e.x
+        near_y = e.y
+    }
+    let fx: i64 = 0
+    let fy: i64 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 {
+            let dx = (s.px - e.x).to_i64()
+            let dy = (s.py - e.y).to_i64()
+            let d2 = dx * dx + dy * dy
+            let r = (enemy_radius_px(e.kind.to_u32()) * SUB + 220 * SUB).to_i64()
+            if d2 < r * r {
+                let d = isqrt_u64(d2.to_u64()).to_i64()
+                let w = (r - d) * 4096 / (d + 3 * SUB.to_i64())
+                if d > 0 {
+                    fx += dx * w / d
+                    fy += dy * w / d
+                }
+            }
+        }
+    }
+    for i in 0..MAX_EBULLETS {
+        let b = s.ebullets[i.to_u64()]
+        if b.alive != 0 {
+            let bx = (b.x + b.vx * 6).to_i64()
+            let by = (b.y + b.vy * 6).to_i64()
+            let dx = s.px.to_i64() - bx
+            let dy = s.py.to_i64() - by
+            let d2 = dx * dx + dy * dy
+            let r = 130i64 * SUB.to_i64()
+            if d2 < r * r {
+                let d = isqrt_u64(d2.to_u64()).to_i64()
+                let w = (r - d) * 7000 / (d + 2 * SUB.to_i64())
+                if d > 0 {
+                    fx += dx * w / d
+                    fy += dy * w / d
+                }
+            }
+        }
+    }
+    let edge = 220 * SUB
+    if s.px < edge { fx += ((edge - s.px) * 40).to_i64() }
+    if s.px > WORLD_W - edge { fx -= ((s.px - (WORLD_W - edge)) * 40).to_i64() }
+    if s.py < edge { fy += ((edge - s.py) * 40).to_i64() }
+    if s.py > WORLD_H - edge { fy -= ((s.py - (WORLD_H - edge)) * 40).to_i64() }
+    fx += ((WORLD_W / 2 - s.px).to_i64()) / 8
+    fy += ((WORLD_H / 2 - s.py).to_i64()) / 8
+    let thresh: i64 = 600
+    let buttons: u32 = 0
+    if fx > thresh { buttons |= BTN_RIGHT }
+    if fx < -thresh { buttons |= BTN_LEFT }
+    if fy > thresh { buttons |= BTN_DOWN }
+    if fy < -thresh { buttons |= BTN_UP }
+    let danger_enemy = near_d < (95i64 * SUB.to_i64()) * (95i64 * SUB.to_i64())
+    let danger_bullet = false
+    for i in 0..MAX_EBULLETS {
+        let b = s.ebullets[i.to_u64()]
+        if b.alive != 0 {
+            let bx = (b.x + b.vx * 8).to_i64()
+            let by = (b.y + b.vy * 8).to_i64()
+            let dx = s.px.to_i64() - bx
+            let dy = s.py.to_i64() - by
+            let r = 46i64 * SUB.to_i64()
+            if dx * dx + dy * dy < r * r { danger_bullet = true }
+        }
+    }
+    if (danger_enemy || danger_bullet) && s.dash_cd_ms == 0 && s.dash_timer_ms == 0 {
+        if buttons == 0 && ni >= 0 {
+            let ax = s.px - near_x
+            let ay = s.py - near_y
+            if ax > 0 { buttons |= BTN_RIGHT } else if ax < 0 { buttons |= BTN_LEFT }
+            if ay > 0 { buttons |= BTN_DOWN } else if ay < 0 { buttons |= BTN_UP }
+        }
+        buttons |= BTN_DASH
+    }
+    (buttons, adx, ady)
+}
+
+priv fn naive_input(s: State) -> (u32, i32, i32) {
+    let ni = nearest_idx(s)
+    let buttons: u32 = 0
+    let adx: i32 = 0
+    let ady: i32 = 0
+    if ni >= 0 {
+        let e = s.enemies[ni.to_u64()]
+        adx = e.x - s.px
+        ady = e.y - s.py
+        let dx = adx / SUB
+        let dy = ady / SUB
+        if dx > 4 { buttons |= BTN_RIGHT }
+        if dx < -4 { buttons |= BTN_LEFT }
+        if dy > 4 { buttons |= BTN_DOWN }
+        if dy < -4 { buttons |= BTN_UP }
+    }
+    (buttons, adx, ady)
+}
+
+pub fn run_bot(mut s: State, policy: u32, max_ms: u64) -> BotResult {
+    let t: u64 = 0
+    let max_sector = s.sector
+    while t < max_ms && s.mode != MODE_DEAD && s.mode != MODE_VICTORY {
+        if s.mode == MODE_LEVEL_UP {
+            bot_choose(mut s, policy)
+        } else if s.mode == MODE_RUN {
+            let (buttons, adx, ady) = match policy {
+                0 => (0u32, 0i32, 0i32),
+                1 => naive_input(s),
+                _ => kiter_input(s),
+            }
+            if adx != 0 || ady != 0 {
+                apply_aim_packed(mut s, pack_aim_px(adx / SUB, ady / SUB))
+            }
+            tick(mut s, buttons)
+            if s.sector > max_sector { max_sector = s.sector }
+        }
+        t += TICK_MS.to_u64()
+    }
+    BotResult {
+        mode: s.mode,
+        time_ms: s.run_time_ms,
+        sector: s.sector,
+        max_sector: max_sector,
+        level: s.level,
+        kills: s.kills,
+        credits: s.credits_earned,
+        hull: s.hull,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bot battery
+// ---------------------------------------------------------------------------
+
+test "battery" {
+    let _ = dbg("== VoidLance bot battery (16 ms ticks, 90 fps input) ==")
+    let seeds = [101u32, 202u32, 303u32]
+    let extra_seeds = [404u32, 505u32]
+
+    let idle_died: u32 = 0
+    let idle_max_t: u64 = 0
+    for seed in seeds {
+        let s = State.new()
+        assert start_run(mut s, 0u32, seed)
+        let r = run_bot(mut s, BOT_IDLE, 600000u64)
+        let line = "idle  seed=$seed mode=${r.mode} time_ms=${r.time_ms} sector=${r.max_sector} level=${r.level} kills=${r.kills}"
+        let _ = dbg(line)
+        assert r.mode == MODE_DEAD
+        assert r.time_ms <= 60000
+        if r.time_ms > idle_max_t { idle_max_t = r.time_ms }
+        idle_died += 1
+    }
+
+    let naive_died: u32 = 0
+    let naive_max_t: u64 = 0
+    for seed in seeds {
+        let s = State.new()
+        assert start_run(mut s, 0u32, seed)
+        let r = run_bot(mut s, BOT_NAIVE, 900000u64)
+        let line = "naive seed=$seed mode=${r.mode} time_ms=${r.time_ms} sector=${r.max_sector} level=${r.level} kills=${r.kills}"
+        let _ = dbg(line)
+        assert r.mode == MODE_DEAD
+        assert r.time_ms < 240000
+        if r.time_ms > naive_max_t { naive_max_t = r.time_ms }
+        naive_died += 1
+    }
+
+    let kiter_wins: u32 = 0
+    let kiter_runs: u32 = 0
+    let kiter_min_t: u64 = 0
+    let kiter_max_t: u64 = 0
+    let kiter_min_lvl: u32 = 999
+    let all_seeds: Vec<u32> = Vec.new<u32>()
+    for sd in seeds { all_seeds.push(sd) }
+    for sd in extra_seeds { all_seeds.push(sd) }
+    for seed in all_seeds {
+        let s = State.new()
+        assert start_run(mut s, 0u32, seed)
+        let r = run_bot(mut s, BOT_KITER, 900000u64)
+        let line = "kiter seed=$seed mode=${r.mode} time_ms=${r.time_ms} sector=${r.max_sector} level=${r.level} kills=${r.kills} credits=${r.credits} hull=${r.hull}"
+        let _ = dbg(line)
+        assert r.mode == MODE_VICTORY
+        assert r.max_sector == 3
+        assert r.time_ms >= 240000 && r.time_ms <= 480000
+        assert r.level >= 10
+        if kiter_min_t == 0 || r.time_ms < kiter_min_t { kiter_min_t = r.time_ms }
+        if r.time_ms > kiter_max_t { kiter_max_t = r.time_ms }
+        if r.level < kiter_min_lvl { kiter_min_lvl = r.level }
+        kiter_wins += 1
+        kiter_runs += 1
+    }
+    assert kiter_wins >= 3
+    let summary = "battery summary: idle $idle_died/3 died (max ${idle_max_t} ms) | naive $naive_died/3 died (max ${naive_max_t} ms) | kiter $kiter_wins/$kiter_runs won (${kiter_min_t}-${kiter_max_t} ms, min level $kiter_min_lvl)"
+    let _ = dbg(summary)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "unit: xp curve, level-up, offers and choose" {
+    assert xp_next_for(1) == 12
+    assert xp_next_for(2) == 22
+    assert xp_next_for(3) == 36
+    let prev: u32 = 0
+    for l in 1..60u32 {
+        let v = xp_next_for(l)
+        assert v > prev
+        prev = v
+    }
+
+    let s = fresh_run(101)
+    assert s.mode == MODE_RUN && s.sector == 1 && s.ship_class == 0 && s.run_ship == 0
+    assert s.hull == 80 && s.hull_max == 80 && s.shield == 40 && s.shield_max == 40
+    assert s.rerolls == 1 && s.level == 1 && s.xp == 0 && s.xp_next == 12 && s.pending_levels == 0
+    assert s.dash_cd_max_ms == 2200 && s.fire_cd_ms == 0 && s.boss_hp == 0
+    assert s.seed == 101
+
+    // An orb worth 14 xp at the player: pickup, single level, queued offer set.
+    s.spawn_timer_ms = 1000000
+    s.orbs[0] = Orb { alive: 1, sub: 1, x: s.px, y: s.py, vx: 0, vy: 0, xp: 14 }
+    clear_events(mut s)
+    tick(mut s, 0u32)
+    assert s.xp == 2 && s.level == 2 && s.xp_next == 22 && s.pending_levels == 1
+    assert s.mode == MODE_LEVEL_UP
+    assert count_ev(s, EV_LEVEL_UP) == 1 && count_ev(s, EV_PICKUP) == 1
+    let (has_lv, lv) = find_ev(s, EV_LEVEL_UP)
+    assert has_lv && lv.a == 2 && lv.b == 1
+    let (has_pk, pk) = find_ev(s, EV_PICKUP)
+    assert has_pk && pk.a == 0 && pk.b == 14 && pk.c == 14
+    // Three distinct valid offers below max rank.
+    assert s.offers[0] > 0 && s.offers[1] > 0 && s.offers[2] > 0
+    assert offers_valid(s)
+    assert s.offers[0] != s.offers[1] && s.offers[1] != s.offers[2] && s.offers[0] != s.offers[2]
+
+    // Invalid choose slots are refused.
+    assert !choose_offer(mut s, 3u32)
+    assert !choose_offer(mut s, 9u32)
+    assert s.mode == MODE_LEVEL_UP && s.pending_levels == 1
+    // Valid choose applies the offered upgrade and resumes the run.
+    let picked = s.offers[0] - 1
+    clear_events(mut s)
+    assert choose_offer(mut s, 0u32)
+    assert s.upgrades[picked.to_u64()] == 1
+    assert s.mode == MODE_RUN && s.pending_levels == 0
+    assert s.offers[0] == 0 && s.offers[1] == 0 && s.offers[2] == 0
+    assert count_ev(s, EV_UPGRADE) == 1
+    let (has_up, up) = find_ev(s, EV_UPGRADE)
+    assert has_up && up.a == picked.to_u8() && up.b == 1
+    // No choose outside level-up.
+    assert !choose_offer(mut s, 0u32)
+    assert !choose_offer(mut s, 0u32)
+}
+
+test "unit: pending level-ups, reroll, limited pool" {
+    // 40 xp: level 2 (12) -> 22 needed? 40 - 12 = 28 >= 22 -> level 3, xp 6.
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    s.orbs[0] = Orb { alive: 1, sub: 1, x: s.px, y: s.py, vx: 0, vy: 0, xp: 40 }
+    clear_events(mut s)
+    tick(mut s, 0u32)
+    assert s.level == 3 && s.xp == 6 && s.pending_levels == 2 && s.xp_next == 36
+    assert s.mode == MODE_LEVEL_UP
+    assert count_ev(s, EV_LEVEL_UP) == 2
+    assert offers_valid(s)
+    let old = s.offers
+    assert s.rerolls == 1
+    assert reroll_offers(mut s)
+    assert s.rerolls == 0 && s.mode == MODE_LEVEL_UP && s.pending_levels == 2
+    assert offers_valid(s)
+    // With 10 upgrades available the 3 excluded ones cannot come back.
+    assert s.offers[0] != old[0] && s.offers[1] != old[0] && s.offers[2] != old[0]
+    assert s.offers[0] != old[1] && s.offers[1] != old[1] && s.offers[2] != old[1]
+    assert s.offers[0] != old[2] && s.offers[1] != old[2] && s.offers[2] != old[2]
+    let (has_rr, rr) = find_ev(s, EV_REROLL)
+    assert has_rr && rr.a == 0
+    // No rerolls left.
+    assert !reroll_offers(mut s)
+    assert s.rerolls == 0
+    // First choose keeps mode 2 with a fresh valid offer set.
+    assert choose_offer(mut s, 1u32)
+    assert s.pending_levels == 1 && s.mode == MODE_LEVEL_UP && offers_valid(s)
+    // Second choose resumes the run.
+    let slot: u32 = 0
+    for k in 0..3u32 { if s.offers[k.to_u64()] > 0 { slot = k } }
+    assert choose_offer(mut s, slot)
+    assert s.pending_levels == 0 && s.mode == MODE_RUN
+    // Reroll/choose rejected outside level-up.
+    assert !reroll_offers(mut s)
+
+    // Limited pool: only upgrade 9 left below max.
+    let s2 = fresh_run(202)
+    for id in 0..UPGRADE_COUNT { s2.upgrades[id.to_u64()] = upgrade_max_rank(id) }
+    s2.upgrades[9] = 1
+    s2.mode = MODE_LEVEL_UP
+    s2.pending_levels = 1
+    open_offers(mut s2, false)
+    assert s2.offers[0] == 10 && s2.offers[1] == 0 && s2.offers[2] == 0
+    assert offers_valid(s2)
+    assert !choose_offer(mut s2, 1u32)
+    assert choose_offer(mut s2, 0u32)
+    assert s2.upgrades[9] == 2 && s2.mode == MODE_RUN
+
+    // Empty pool (everything maxed) rolls an empty offer set.
+    let s3 = fresh_run(303)
+    for id in 0..UPGRADE_COUNT { s3.upgrades[id.to_u64()] = upgrade_max_rank(id) }
+    s3.mode = MODE_LEVEL_UP
+    s3.pending_levels = 1
+    open_offers(mut s3, false)
+    assert s3.offers[0] == 0 && s3.offers[1] == 0 && s3.offers[2] == 0
+
+    // Meta Reroll Module grants +1 starting reroll per rank (base 1).
+    let s4 = State.new()
+    s4.meta_ranks = 2u32 << (MU_REROLL * 4)
+    assert start_run(mut s4, 0u32, 7)
+    assert s4.rerolls == 3
+}
+
+test "unit: damage, shield, i-frames, regen, death" {
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    clear_events(mut s)
+    damage_player(mut s, 10)
+    assert s.shield == 30 && s.hull == 80 && s.invuln_ms == IFRAMES_MS && s.since_damage_ms == 0
+    assert s.regen_acc_ms == 0
+    assert count_ev(s, EV_PLAYER_HIT) == 1
+    let e0 = ev_at(s, 0)
+    assert e0.a == 1 && e0.b == 10
+    // Invulnerable: ignored.
+    damage_player(mut s, 10)
+    assert s.shield == 30 && s.hull == 80
+    // Let the 650 ms i-frame window expire (41 ticks = 656 ms).
+    for _ in 0..41 { tick(mut s, 0u32) }
+    assert s.invuln_ms == 0
+    assert s.shield == 30   // no regen before 2.4 s without damage
+    // 35 damage: 30 absorbed by shield (break), 5 to hull.
+    clear_events(mut s)
+    damage_player(mut s, 35)
+    assert s.shield == 0 && s.hull == 75 && s.invuln_ms == 650
+    assert s.ev_count == 3
+    let a0 = ev_at(s, 0)
+    let a1 = ev_at(s, 1)
+    let a2 = ev_at(s, 2)
+    assert a0.ty == EV_PLAYER_HIT && a0.a == 1 && a0.b == 30
+    assert a1.ty == EV_SHIELD_BREAK
+    assert a2.ty == EV_PLAYER_HIT && a2.a == 0 && a2.b == 5
+    // Lethal hit: death banks the run and switches to dead.
+    s.invuln_ms = 0
+    credit_add(mut s, 25)
+    clear_events(mut s)
+    damage_player(mut s, 999)
+    assert s.hull == 0 && s.mode == MODE_DEAD
+    assert count_ev(s, EV_DEATH) == 1
+    let (has_dd, d0) = find_ev(s, EV_DEATH)
+    assert has_dd && d0.a == 1 && d0.c == 25
+    assert s.meta_credits == 25 && s.runs == 1 && s.wins == 0
+    assert s.last_credits == 25 && s.last_victory == 0 && s.best_time_ms == 0
+    assert count_alive_enemies(s) == 0
+
+    // Shield regen: 2.4 s delay, then 2/s (base) in 1000 ms steps.
+    let s2 = fresh_run(202)
+    s2.spawn_timer_ms = 1000000
+    s2.shield = 0
+    s2.hull = 80
+    s2.since_damage_ms = 0
+    for _ in 0..149 { tick(mut s2, 0u32) }   // 2384 ms since damage
+    assert s2.shield == 0 && s2.since_damage_ms == 2384
+    tick(mut s2, 0u32)                        // 2400 ms: regen accumulation starts
+    for _ in 0..62 { tick(mut s2, 0u32) }
+    assert s2.shield == 2                      // first 1000 ms of regen
+    for _ in 0..62 { tick(mut s2, 0u32) }
+    assert s2.shield == 4
+    // Shield Capacitor raises the regen rate (2 + 2/rank per second).
+    s2.upgrades[UP_SHIELD.to_u64()] = 2
+    assert shield_regen_per_s(s2) == 6
+}
+
+test "unit: dash, i-frames, cooldown, thruster" {
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    let x0 = s.px
+    clear_events(mut s)
+    tick(mut s, BTN_DASH)
+    assert s.dash_timer_ms == DASH_MS - TICK_MS
+    assert s.dash_cd_ms == 2200 && s.dash_cd_max_ms == 2200
+    assert s.invuln_ms == DASH_IFRAMES_MS
+    assert s.dash_charges == 0
+    assert count_ev(s, EV_DASH) == 1
+    // No move input: dash goes along the aim direction (right) at 3x speed.
+    assert s.px - x0 == 2641
+    for _ in 0..8 { tick(mut s, 0u32) }
+    assert s.dash_timer_ms == 0
+    assert s.px - x0 == 9 * 2641
+    assert s.dash_cd_ms == 2200 - 8 * 16
+    // Dash i-frames end after 260 ms, before the cooldown.
+    for _ in 0..9 { tick(mut s, 0u32) }
+    assert s.invuln_ms == 0
+    // Cannot dash while cooling down; dash bit is consumed on the first tick.
+    tick(mut s, BTN_DASH)
+    assert count_ev(s, EV_DASH) == 1
+    for _ in 0..140 { tick(mut s, 0u32) }
+    assert s.dash_cd_ms == 0 && s.dash_charges == 1
+    tick(mut s, BTN_DASH)
+    assert count_ev(s, EV_DASH) == 2 && s.dash_charges == 0
+    // Dash along movement input.
+    for _ in 0..200 { tick(mut s, 0u32) }
+    assert s.dash_cd_ms == 0
+    let y0 = s.py
+    tick(mut s, BTN_DASH | BTN_DOWN)
+    assert s.py - y0 == 2641 && s.px == s.px   // moved straight down
+
+    // Thruster: +10% speed and x0.88 dash cooldown per rank.
+    let t = fresh_run(202)
+    t.upgrades[UP_THRUST.to_u64()] = 4
+    assert dash_cd_ms(t) == 1318
+    assert move_speed_px_s(t) == 301
+    t.dash_cd_max_ms = 1318
+    let x1 = t.px
+    t.spawn_timer_ms = 1000000
+    tick(mut t, BTN_RIGHT)
+    assert t.px - x1 == 1232   // dir_vel(1024, 0, 301) = 1024*301/250
+
+    // Phantom: 65% dash cooldown, 88% fire interval.
+    let p = State.new()
+    p.ships_unlocked = 7
+    assert start_run(mut p, SHIP_PHANTOM, 5)
+    assert p.dash_cd_max_ms == 1430
+    assert fire_interval_ms(p) == 176
+    assert move_speed_px_s(p) == 266
+}
+
+test "unit: weapons and in-run upgrades" {
+    // Base pulse.
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    clear_events(mut s)
+    tick(mut s, 0u32)
+    assert count_pb(s) == 1 && count_pb_sub(s, W_PULSE) == 1
+    let b0 = s.pbullets[0]
+    assert b0.dmg == 10 && b0.pierce == 0 && b0.x == s.px + 2293 && b0.y == s.py
+    assert b0.vx == 2293   // dir_vel(1024, 0, 560)
+    assert s.fire_cd_ms == 200
+    let (has_shot, shot) = find_ev(s, EV_SHOT)
+    assert has_shot && shot.a == W_PULSE
+
+    // Twin Cannon: +1 lane per rank, 10 px spacing, perpendicular.
+    let s1 = fresh_run(102)
+    s1.spawn_timer_ms = 1000000
+    s1.upgrades[UP_TWIN.to_u64()] = 2
+    tick(mut s1, 0u32)
+    assert count_pb_sub(s1, W_PULSE) == 3
+    let ys: Vec<i32> = Vec.new<i32>()
+    for i in 0..MAX_PBULLETS {
+        let b = s1.pbullets[i.to_u64()]
+        if b.alive != 0 { ys.push(b.y) }
+    }
+    assert ys.len() == 3
+    let py = s1.py
+    assert ys[0] == py - 2560 && ys[1] == py && ys[2] == py + 2560
+
+    // Spread Shot: one alternating side pellet per rank at 12 deg steps, 70%.
+    let s2 = fresh_run(103)
+    s2.spawn_timer_ms = 1000000
+    s2.upgrades[UP_SPREAD.to_u64()] = 2
+    tick(mut s2, 0u32)
+    assert count_pb_sub(s2, W_PULSE) == 1 && count_pb_sub(s2, W_SPREAD) == 2
+    let sp_a = s2.pbullets[1]
+    let sp_b = s2.pbullets[2]
+    assert sp_a.sub == W_SPREAD && sp_a.dmg == 7
+    assert sp_a.vx == 2004 && sp_a.vy == 426
+    assert sp_b.vx == 2004 && sp_b.vy == -426
+
+    // Rear Turret: rank 1 one stream straight back, rank 2 two at +/-12 deg.
+    let s3 = fresh_run(104)
+    s3.spawn_timer_ms = 1000000
+    s3.upgrades[UP_REAR.to_u64()] = 1
+    tick(mut s3, 0u32)
+    assert count_pb_sub(s3, W_REAR) == 1
+    let rb = s3.pbullets[1]
+    assert rb.dmg == 7 && rb.vx == -2048 && rb.vy == 0
+    let s4 = fresh_run(105)
+    s4.spawn_timer_ms = 1000000
+    s4.upgrades[UP_REAR.to_u64()] = 2
+    tick(mut s4, 0u32)
+    assert count_pb_sub(s4, W_REAR) == 2
+    let r1 = s4.pbullets[1]
+    let r2 = s4.pbullets[2]
+    assert r1.vx == -2004 && r1.vy == -426
+    assert r2.vx == -2004 && r2.vy == 426
+
+    // Rapid Fire: x0.88 per rank from the ship fire interval.
+    let s5 = fresh_run(106)
+    assert fire_interval_ms(s5) == 200
+    s5.upgrades[UP_RAPID.to_u64()] = 1
+    assert fire_interval_ms(s5) == 176
+    s5.upgrades[UP_RAPID.to_u64()] = 5
+    assert fire_interval_ms(s5) == 103
+    s5.ship_class = SHIP_PHANTOM
+    s5.upgrades[UP_RAPID.to_u64()] = 5
+    assert fire_interval_ms(s5) == 90   // 200*88/100=176 -> ... -> 90 floor
+
+    // Piercing Lance: +1 pierce and +12% bolt damage per rank.
+    let s6 = fresh_run(107)
+    assert bolt_damage(s6, 100) == 10
+    s6.upgrades[UP_PIERCE.to_u64()] = 2
+    assert bolt_damage(s6, 100) == 12
+    assert bolt_damage(s6, 70) == 8
+    // Piercing bullet hits three enemies in a row and then expires.
+    s6.spawn_timer_ms = 1000000
+    for k in 0..3u32 {
+        spawn_enemy(mut s6, EN_SCOUT, s6.px + (48 + 36 * k.to_i32()) * SUB, s6.py)
+    }
+    for i in 0..MAX_ENEMIES {
+        let idx = i.to_u64()
+        if s6.enemies[idx].alive != 0 && s6.enemies[idx].kind == 0 && s6.enemies[idx].x > s6.px {
+            s6.enemies[idx].hp = 100
+            s6.enemies[idx].max_hp = 100
+        }
+    }
+    clear_events(mut s6)
+    tick(mut s6, 0u32)
+    s6.fire_cd_ms = 1000000   // only the first volley
+    for _ in 0..40 { tick(mut s6, 0u32) }
+    assert count_ev(s6, EV_HIT) == 3
+    assert count_pb(s6) == 0   // pierce 2 -> third hit kills the bullet
+    let hp_ok: u32 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s6.enemies[i.to_u64()]
+        if e.alive != 0 && e.kind == 0 && e.hp == 88 { hp_ok += 1 }
+    }
+    assert hp_ok == 3
+
+    // Without Piercing Lance the same bullet stops at the first enemy.
+    let s7 = fresh_run(108)
+    s7.spawn_timer_ms = 1000000
+    for k in 0..3u32 {
+        spawn_enemy(mut s7, EN_SCOUT, s7.px + (48 + 36 * k.to_i32()) * SUB, s7.py)
+    }
+    for i in 0..MAX_ENEMIES {
+        let idx = i.to_u64()
+        if s7.enemies[idx].alive != 0 && s7.enemies[idx].kind == 0 && s7.enemies[idx].x > s7.px {
+            s7.enemies[idx].hp = 100
+            s7.enemies[idx].max_hp = 100
+        }
+    }
+    clear_events(mut s7)
+    tick(mut s7, 0u32)
+    s7.fire_cd_ms = 1000000
+    for _ in 0..40 { tick(mut s7, 0u32) }
+    assert count_ev(s7, EV_HIT) == 1
+
+    // Missile Rack: 1 homing missile per rank every 2400 ms, dmg 26, splash 36 px.
+    let s8 = fresh_run(109)
+    s8.spawn_timer_ms = 1000000
+    s8.upgrades[UP_MISSILE.to_u64()] = 1
+    s8.fire_cd_ms = 1000000   // isolate missiles from the pulse gun
+    spawn_enemy(mut s8, EN_SCOUT, s8.px + 120 * SUB, s8.py)
+    spawn_enemy(mut s8, EN_SCOUT, s8.px + 140 * SUB, s8.py)
+    spawn_enemy(mut s8, EN_SCOUT, s8.px + 300 * SUB, s8.py)
+    clear_events(mut s8)
+    tick(mut s8, 0u32)
+    assert count_ev(s8, EV_SHOT) == 1
+    let (has_ms, ms_line) = find_ev(s8, EV_SHOT)
+    assert has_ms && ms_line.a == W_MISSILE
+    let missiles_alive: u32 = 0
+    for i in 0..MAX_MISSILES {
+        let m = s8.missiles[i.to_u64()]
+        if m.alive != 0 {
+            missiles_alive += 1
+            assert m.dmg == 26
+        }
+    }
+    assert missiles_alive == 1
+    assert s8.missile_cd_ms == 2400
+    for _ in 0..60 { tick(mut s8, 0u32) }
+    // The two clustered scouts (20 px apart) both die to the 36 px splash.
+    assert s8.kills == 2
+    assert count_ev(s8, EV_KILL) == 2
+    let scouts_left: u32 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s8.enemies[i.to_u64()]
+        if e.alive != 0 && e.kind == 0 { scouts_left += 1 }
+    }
+    assert scouts_left == 1
+    // Second launch after the 2400 ms cooldown.
+    let launched: u32 = 0
+    for i in 0..MAX_MISSILES { if s8.missiles[i.to_u64()].alive != 0 { launched += 1 } }
+    assert launched == 0
+    s8.missile_cd_ms = 0
+    tick(mut s8, 0u32)
+    for i in 0..MAX_MISSILES { if s8.missiles[i.to_u64()].alive != 0 { launched += 1 } }
+    assert launched == 1
+
+    // Shield Capacitor and Hull Plating on pick.
+    let s9 = fresh_run(110)
+    s9.mode = MODE_LEVEL_UP
+    s9.pending_levels = 1
+    s9.offers = [UP_SHIELD + 1, UP_HULL + 1, UP_TWIN + 1]
+    assert choose_offer(mut s9, 0u32)
+    assert s9.upgrades[6] == 1 && s9.shield == 52 && s9.shield_max == 52
+    s9.mode = MODE_LEVEL_UP
+    s9.pending_levels = 1
+    s9.offers = [UP_HULL + 1, UP_SHIELD + 1, UP_TWIN + 1]
+    s9.hull = 40
+    assert choose_offer(mut s9, 0u32)
+    assert s9.upgrades[7] == 1 && s9.hull_max == 100 && s9.hull == 60
+    assert shield_regen_per_s(s9) == 4
+
+    // Tractor Beam: magnet radius +28%/rank, xp gain +10%/rank.
+    let s10 = fresh_run(111)
+    s10.spawn_timer_ms = 1000000
+    s10.upgrades[UP_TRACTOR.to_u64()] = 2
+    assert xp_gain_pct(s10) == 120
+    assert magnet_radius(s10) == 23961   // 60 px * 156% in sub-units
+    s10.orbs[0] = Orb { alive: 1, sub: 0, x: s10.px + 80 * SUB, y: s10.py, vx: 0, vy: 0, xp: 10 }
+    s10.orbs[1] = Orb { alive: 1, sub: 0, x: s10.px, y: s10.py + 100 * SUB, vx: 0, vy: 0, xp: 10 }
+    let far_y = s10.py + 100 * SUB
+    tick(mut s10, 0u32)
+    assert s10.orbs[0].x < s10.px + 80 * SUB
+    assert s10.orbs[1].y == far_y
+    s10.orbs[2] = Orb { alive: 1, sub: 0, x: s10.px, y: s10.py, vx: 0, vy: 0, xp: 5 }
+    tick(mut s10, 0u32)
+    assert s10.xp == 6
+
+    // Head Start meta: +8% xp per rank.
+    let s11 = fresh_run(112)
+    s11.meta_ranks = 2u32 << (MU_HEADSTART * 4)
+    assert xp_gain_pct(s11) == 116
+}
+
+test "unit: edge spawns, wave director, alive cap, boss spawn" {
+    // edge_pos_far is always inside the arena and >= 180 px from the player.
+    let s = fresh_run(303)
+    for _ in 0..50 {
+        let (x, y) = edge_pos_far(mut s)
+        assert x >= 0 && x <= WORLD_W && y >= 0 && y <= WORLD_H
+        assert dist2(x, y, s.px, s.py) >= max_dist2_i64(SPAWN_MIN_PLAYER_DIST)
+    }
+
+    // Early sector-1 spawns are scouts spawned at the edge, away from the player.
+    let s2 = fresh_run(303)
+    for _ in 0..40 { tick(mut s2, 0u32) }
+    assert count_alive_enemies(s2) >= 1
+    for i in 0..MAX_ENEMIES {
+        let e = s2.enemies[i.to_u64()]
+        if e.alive != 0 {
+            assert e.kind == 0
+            assert e.hp == 14 && e.max_hp == 14
+        }
+    }
+
+    // Regular alive cap 70 and sector scaling by wave time.
+    let s3 = fresh_run(404)
+    s3.hull_max = 1000000
+    s3.hull = 1000000
+    s3.shield_max = 0
+    s3.shield = 0
+    s3.fire_cd_ms = 1000000
+    let saw_fighter = false
+    let saw_cruiser = false
+    let max_alive: u32 = 0
+    for _ in 0..4300 {
+        tick(mut s3, 0u32)
+        let n = count_alive_enemies_regular(s3)
+        if n > max_alive { max_alive = n }
+        if (s3.flags & 1) == 0 {
+            assert n <= ENEMY_ALIVE_CAP
+        }
+        for i in 0..MAX_ENEMIES {
+            let e = s3.enemies[i.to_u64()]
+            if e.alive != 0 {
+                if e.kind == 1 && e.max_hp == 32 { saw_fighter = true }
+                if e.kind == 2 && e.max_hp == 115 { saw_cruiser = true }
+            }
+        }
+    }
+    assert max_alive >= 20
+    assert saw_fighter && saw_cruiser
+    // Wave 1 is 75 s = 4688 ticks; after 4300 ticks the boss is not up yet.
+    assert (s3.flags & 1) == 0 && s3.sector == 1 && s3.sector_time_ms == 4300 * 16
+
+    // Sector-2 and sector-3 base stats scale by 140%/185% and 115%/130%.
+    assert enemy_hp_for(EN_SCOUT, 2) == 19 && enemy_hp_for(EN_SCOUT, 3) == 25
+    assert enemy_hp_for(EN_CRUISER, 2) == 161 && enemy_hp_for(EN_CRUISER, 3) == 212
+    assert enemy_hp_for(EN_BOSS, 2) == sector_boss_hp(2) && enemy_hp_for(EN_BOSS, 3) == 5000
+    assert enemy_contact_for(EN_SCOUT, 2) == 8 && enemy_contact_for(EN_SCOUT, 3) == 9
+    assert enemy_bullet_dmg_for(EN_FIGHTER, 2) == 9 && enemy_bullet_dmg_for(EN_FIGHTER, 3) == 10
+
+    // Boss spawns exactly when the wave timer completes; regular spawns stop.
+    let s4 = fresh_run(505)
+    s4.hull_max = 100000
+    s4.hull = 100000
+    s4.shield_max = 0
+    s4.shield = 0
+    clear_events(mut s4)
+    let guard: u32 = 0
+    while (s4.flags & 1) == 0 && guard < 6000 {
+        if s4.mode == MODE_LEVEL_UP {
+            bot_choose(mut s4, BOT_KITER)
+        } else {
+            tick(mut s4, 0u32)
+            guard += 1
+            if guard == 4600 { clear_events(mut s4) }
+        }
+    }
+    assert (s4.flags & 1) != 0
+    assert s4.sector_time_ms == sector_wave_ms(1)
+    assert guard == 4688   // 75000 ms / 16 ms
+    let bi = boss_index(s4)
+    assert bi >= 0
+    let b = s4.enemies[bi.to_u64()]
+    assert b.kind == 3 && b.hp == sector_boss_hp(1) && b.max_hp == sector_boss_hp(1)
+    assert s4.boss_hp == sector_boss_hp(1) && s4.boss_max_hp == sector_boss_hp(1)
+    assert count_ev(s4, EV_BOSS_SPAWN) == 1
+    let (has_bs, bs) = find_ev(s4, EV_BOSS_SPAWN)
+    assert has_bs && bs.a == 1 && bs.c == 1400
+    // The wave clock is clamped at the wave length while the boss is active.
+    tick(mut s4, 0u32)
+    assert s4.sector_time_ms == sector_wave_ms(1)
+    let idx_before = s4.spawn_index
+    let reg_before = count_alive_enemies_regular(s4)
+    for _ in 0..200 { tick(mut s4, 0u32) }
+    assert s4.spawn_index == idx_before
+    assert count_alive_enemies_regular(s4) <= reg_before
+    // No new regular enemies appear once the boss is active.
+    assert count_alive_enemies_regular(s4) <= ENEMY_ALIVE_CAP
+}
+
+test "unit: boss patterns and phase 2" {
+    let s = fresh_run(606)
+    s.spawn_timer_ms = 1000000
+    s.hull_max = 100000
+    s.hull = 100000
+    s.shield_max = 0
+    s.shield = 0
+    spawn_enemy(mut s, EN_BOSS, s.px + 420 * SUB, s.py)
+    assert s.boss_hp == 1400 && s.boss_max_hp == 1400 && (s.flags & 1) != 0
+    let bi = boss_index(s)
+    assert bi >= 0
+    let bu = bi.to_u32()
+    // Park the boss far away and keep its timers from firing while poking one.
+    s.enemies[bi.to_u64()].x = s.px + 420 * SUB
+    s.enemies[bi.to_u64()].y = s.py
+    s.enemies[bi.to_u64()].fire_cd = 0
+    s.enemies[bi.to_u64()].fire_cd2 = 100000
+    s.enemies[bi.to_u64()].fire_cd3 = 100000
+    clear_events(mut s)
+    update_enemy(mut s, bu)
+    assert count_eb_sub(s, EB_LASER) == 5
+    assert s.enemies[bi.to_u64()].fire_cd == 1100
+    let l0 = first_eb_sub(s, EB_LASER)
+    assert l0.dmg == 10
+    let (has_es, es) = find_ev(s, EV_ENEMY_SHOT)
+    assert has_es && es.a == EB_LASER
+
+    // Phase 1 radial: 12 orbs.
+    s.enemies[bi.to_u64()].fire_cd2 = 0
+    update_enemy(mut s, bu)
+    assert count_eb_sub(s, EB_ORB) == 12
+    assert s.enemies[bi.to_u64()].fire_cd2 == 2600
+    let o0 = first_eb_sub(s, EB_ORB)
+    assert o0.dmg == 10
+
+    // 2 homing missiles.
+    s.enemies[bi.to_u64()].fire_cd3 = 0
+    update_enemy(mut s, bu)
+    assert count_eb_sub(s, EB_MISSILE) == 2
+    assert s.enemies[bi.to_u64()].fire_cd3 == 3400
+    let m0 = first_eb_sub(s, EB_MISSILE)
+    assert m0.dmg == 16
+
+    // Still phase 1 at exactly 50% hp (700 of 1400).
+    s.enemies[bi.to_u64()].hp = 700
+    assert !(s.enemies[bi.to_u64()].hp * 2 < s.enemies[bi.to_u64()].max_hp)
+
+    // Phase 2 (below 50%): intervals x0.72, radial becomes 16 orbs.
+    s.enemies[bi.to_u64()].hp = 699
+    for i in 0..MAX_EBULLETS { s.ebullets[i.to_u64()] = zero_ebullet() }
+    s.enemies[bi.to_u64()].fire_cd = 0
+    s.enemies[bi.to_u64()].fire_cd2 = 500
+    s.enemies[bi.to_u64()].fire_cd3 = 500
+    update_enemy(mut s, bu)
+    assert count_eb_sub(s, EB_LASER) == 5
+    assert s.enemies[bi.to_u64()].fire_cd == 792
+    s.enemies[bi.to_u64()].fire_cd2 = 0
+    update_enemy(mut s, bu)
+    assert count_eb_sub(s, EB_ORB) == 16
+    assert s.enemies[bi.to_u64()].fire_cd2 == 1872
+    s.enemies[bi.to_u64()].fire_cd3 = 0
+    update_enemy(mut s, bu)
+    assert count_eb_sub(s, EB_MISSILE) == 2
+    assert s.enemies[bi.to_u64()].fire_cd3 == 2448
+
+    // Fighter aimed bolt: 260 px/s, dmg 8, every 1500 ms.
+    let s2 = fresh_run(607)
+    s2.spawn_timer_ms = 1000000
+    s2.hull_max = 100000
+    s2.hull = 100000
+    s2.shield_max = 0
+    s2.shield = 0
+    spawn_enemy(mut s2, EN_FIGHTER, s2.px + 280 * SUB, s2.py)
+    let fi = alive_enemy_index(s2, EN_FIGHTER)
+    assert fi >= 0
+    let fu = fi.to_u32()
+    s2.enemies[fi.to_u64()].fire_cd = 0
+    update_enemy(mut s2, fu)
+    assert count_eb_sub(s2, EB_LASER) == 1
+    assert s2.enemies[fi.to_u64()].fire_cd == 1500
+    let fb = first_eb_sub(s2, EB_LASER)
+    assert fb.dmg == 8
+    // Cruiser radial: 8 bullets, dmg 9, every 2400 ms.
+    let s3 = fresh_run(608)
+    s3.spawn_timer_ms = 1000000
+    s3.hull_max = 100000
+    s3.hull = 100000
+    s3.shield_max = 0
+    s3.shield = 0
+    spawn_enemy(mut s3, EN_CRUISER, s3.px + 300 * SUB, s3.py)
+    let ci = alive_enemy_index(s3, EN_CRUISER)
+    s3.enemies[ci.to_u64()].fire_cd = 0
+    update_enemy(mut s3, ci.to_u32())
+    assert count_eb_sub(s3, EB_RADIAL) == 8
+    assert s3.enemies[ci.to_u64()].fire_cd == 2400
+    assert first_eb_sub(s3, EB_RADIAL).dmg == 9
+}
+
+test "unit: sector transitions and victory banking" {
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    s.hull_max = 100
+    s.hull = 50
+    s.sector_time_ms = sector_wave_ms(1)
+    clear_events(mut s)
+    tick(mut s, 0u32)
+    assert (s.flags & 1) != 0
+    let bi = boss_index(s)
+    assert bi >= 0
+    let credits0 = s.credits_earned
+    // Spawn a couple of hostiles + an enemy bullet to check the transition clears them.
+    spawn_enemy(mut s, EN_SCOUT, s.px + 300 * SUB, s.py + 200 * SUB)
+    s.ebullets[0] = EBullet { alive: 1, sub: 0, life_ms: 1000, dmg: 5, x: s.px + 100 * SUB, y: s.py, vx: 100, vy: 0 }
+    damage_enemy(mut s, bi.to_u32(), 999999)
+    assert s.sector == 2 && s.sector_time_ms == 0 && (s.flags & 1) == 0
+    assert s.boss_hp == 0 && s.boss_max_hp == 0
+    assert s.hull == 65   // 50 + 15 lull heal, capped at hull_max 100
+    assert s.lull_ms == LULL_MS
+    assert s.kills == 1 && s.bosses_killed == 1 && s.meta_bosses == 1
+    assert count_alive_enemies(s) == 0 && count_eb(s) == 0
+    assert s.credits_earned == credits0 + 80 + 60 + 35
+    assert count_ev(s, EV_KILL) == 1 && count_ev(s, EV_BOSS_DOWN) == 1 && count_ev(s, EV_SECTOR_CLEAR) == 1
+    let (has_k0, k0) = find_ev(s, EV_KILL)
+    assert has_k0 && k0.a == 3 && k0.b == 70 && k0.c == 80
+    let (has_bd, bd) = find_ev(s, EV_BOSS_DOWN)
+    assert has_bd && bd.a == 1 && bd.c == 60
+    let (has_sc, sc) = find_ev(s, EV_SECTOR_CLEAR)
+    assert has_sc && sc.a == 1 && sc.c == 35
+    // Large xp orb (70) dropped at the boss.
+    let orb_xp: u32 = 0
+    let orb_sub: u8 = 9
+    for i in 0..MAX_ORBS {
+        let o = s.orbs[i.to_u64()]
+        if o.alive != 0 { orb_xp = o.xp; orb_sub = o.sub }
+    }
+    assert orb_xp == 70 && orb_sub == 1
+    // 2 s lull before spawns resume (spawn timer starts at LULL_MS).
+    for _ in 0..120 { tick(mut s, 0u32) }
+    assert count_alive_enemies(s) == 0
+    for _ in 0..12 { tick(mut s, 0u32) }
+    assert count_alive_enemies(s) >= 1
+
+    // Sector 3 boss kill: victory bonus, banking, victory mode.
+    let v = fresh_run(202)
+    v.spawn_timer_ms = 1000000
+    v.hull_max = 120
+    v.hull = 60
+    v.sector = 3
+    v.sector_time_ms = sector_wave_ms(3)
+    credit_add(mut v, 10)
+    v.run_time_ms = 50000
+    tick(mut v, 0u32)
+    assert (v.flags & 1) != 0 && v.boss_hp == 5000 && v.boss_max_hp == 5000
+    let vbi = boss_index(v)
+    assert vbi >= 0
+    v.kills = 40
+    v.level = 9
+    credit_add(mut v, 0)
+    clear_events(mut v)
+    let t_before = v.run_time_ms
+    damage_enemy(mut v, vbi.to_u32(), 999999)
+    // raw: kill 80 + boss bonus 60 + sector-clear 105 + victory 120 = 365; +10 earlier.
+    assert v.mode == MODE_VICTORY
+    assert v.credits_earned == 375
+    assert count_ev(v, EV_VICTORY) == 1
+    let (has_v, ve) = find_ev(v, EV_VICTORY)
+    assert has_v && ve.c == 375
+    assert v.meta_credits == 375 && v.lifetime_credits == 375
+    assert v.runs == 1 && v.wins == 1 && v.best_sector == 3 && v.best_time_ms == t_before
+    assert v.total_kills == 41 && v.meta_bosses == 1
+    assert v.last_kills == 41 && v.last_sector == 3 && v.last_credits == 375 && v.last_victory == 1
+    assert v.last_time_ms == t_before && v.last_level == 9 && v.last_bosses == 1
+    assert count_alive_enemies(v) == 0 && count_pb(v) == 0 && count_eb(v) == 0
+    assert v.boss_hp == 0 && v.boss_max_hp == 0 && (v.flags & 1) == 0
+    // Second, slower run does not overwrite best_time_ms; a faster run does.
+    assert start_run(mut v, 0u32, 303)
+    v.sector = 3
+    v.sector_time_ms = sector_wave_ms(3)
+    v.run_time_ms = t_before + 5000
+    tick(mut v, 0u32)
+    let vbi2 = boss_index(v)
+    damage_enemy(mut v, vbi2.to_u32(), 999999)
+    assert v.mode == MODE_VICTORY && v.wins == 2
+    assert v.best_time_ms == t_before
+    assert start_run(mut v, 0u32, 404)
+    v.sector = 3
+    v.sector_time_ms = sector_wave_ms(3)
+    v.run_time_ms = 1000
+    tick(mut v, 0u32)
+    let vbi3 = boss_index(v)
+    damage_enemy(mut v, vbi3.to_u32(), 999999)
+    assert v.wins == 3 && v.best_time_ms == 1016
+    assert v.runs == 3
+}
+
+test "unit: banking math, scavenger, abandon, dismiss" {
+    let s = State.new()
+    s.meta_ranks = 2u32 << (MU_SCAVENGER * 4)   // Scavenger rank 2: +20%
+    assert credit_pct(s) == 120
+    assert start_run(mut s, 0u32, 101)
+    s.spawn_timer_ms = 1000000
+    assert credit_add(mut s, 2) == 2       // 2.4 floor
+    assert credit_add(mut s, 8) == 9       // 9.6 floor
+    assert credit_add(mut s, 35) == 42
+    assert credit_add(mut s, 60) == 72
+    assert credit_add(mut s, 120) == 144
+    assert s.credits_earned == 2 + 9 + 42 + 72 + 144
+    s.kills = 12
+    s.sector = 2
+    s.level = 7
+    s.bosses_killed = 1
+    s.meta_bosses = 1
+    s.run_time_ms = 123456
+    s.hull = 1
+    s.invuln_ms = 0
+    clear_events(mut s)
+    damage_player(mut s, 100)
+    assert s.mode == MODE_DEAD
+    let banked = 2 + 9 + 42 + 72 + 144
+    assert s.meta_credits == banked.to_u64() && s.lifetime_credits == banked.to_u64()
+    assert s.runs == 1 && s.wins == 0 && s.best_sector == 2 && s.total_kills == 12 && s.best_time_ms == 0
+    assert s.last_kills == 12 && s.last_sector == 2 && s.last_credits == banked && s.last_victory == 0
+    assert s.last_time_ms == 123456 && s.last_level == 7 && s.last_bosses == 1
+    let (has_d, de) = find_ev(s, EV_DEATH)
+    assert has_d && de.a == 2 && de.c == banked
+
+    // Abandon from run banks once and goes dead; abandon from level_up too.
+    let a = State.new()
+    assert start_run(mut a, 0u32, 101)
+    a.spawn_timer_ms = 1000000
+    credit_add(mut a, 20)
+    clear_events(mut a)
+    assert abandon_run(mut a)
+    assert a.mode == MODE_DEAD && a.last_victory == 0 && a.last_credits == 20
+    assert a.meta_credits == 20 && a.runs == 1 && a.wins == 0
+    assert count_ev(a, EV_DEATH) == 1 && ev_at(a, 0).c == 20
+    assert !abandon_run(mut a)
+    assert a.meta_credits == 20
+    assert start_run(mut a, 0u32, 202)
+    a.mode = MODE_LEVEL_UP
+    a.pending_levels = 1
+    a.offers = [1, 2, 3]
+    credit_add(mut a, 5)
+    assert abandon_run(mut a)
+    assert a.mode == MODE_DEAD && a.pending_levels == 0
+    assert a.offers[0] == 0 && a.offers[1] == 0 && a.offers[2] == 0
+    assert a.meta_credits == 25 && a.last_credits == 5
+    // Dismiss only from dead/victory.
+    assert dismiss_run(mut a)
+    assert a.mode == MODE_TITLE
+    assert !dismiss_run(mut a)
+    assert !abandon_run(mut a)
+    // Title cannot be dismissed or started with a locked ship.
+    assert !start_run(mut a, 1u32, 101)
+    assert !start_run(mut a, 99u32, 101)
+    assert a.mode == MODE_TITLE
+    // Starting again from dead/victory resets the run but keeps meta.
+    assert start_run(mut a, 0u32, 0)
+    assert a.mode == MODE_RUN && a.seed == DEFAULT_SEED && a.sector == 1
+    assert a.meta_credits == 25 && a.runs == 2
+}
+
+test "unit: meta purchase and ships" {
+    let s = State.new()
+    assert !can_buy_meta(s, 0u32)
+    assert !purchase_meta(mut s, 0u32)
+    assert !purchase_meta(mut s, 99u32)
+    s.meta_credits = 1000
+    clear_events(mut s)
+    // Reinforced Frame: 40,70,110,160,220 (sum 600) -> rank 5, credits 400.
+    assert purchase_meta(mut s, MU_FRAME)
+    assert s.meta_credits == 960 && meta_rank(s, MU_FRAME) == 1
+    assert purchase_meta(mut s, MU_FRAME)
+    assert s.meta_credits == 890 && meta_rank(s, MU_FRAME) == 2
+    assert purchase_meta(mut s, MU_FRAME)
+    assert s.meta_credits == 780 && meta_rank(s, MU_FRAME) == 3
+    assert purchase_meta(mut s, MU_FRAME)
+    assert s.meta_credits == 620 && meta_rank(s, MU_FRAME) == 4
+    assert purchase_meta(mut s, MU_FRAME)
+    assert s.meta_credits == 400 && meta_rank(s, MU_FRAME) == 5
+    assert !purchase_meta(mut s, MU_FRAME)   // max rank
+    assert s.meta_credits == 400
+    assert count_ev(s, EV_BUY_META) == 5
+    let (has_bm, bm) = find_ev(s, EV_BUY_META)
+    assert has_bm && bm.a == 0 && bm.b == 1
+    // Reroll Module: 50,100,170 (max 3).
+    assert purchase_meta(mut s, MU_REROLL)
+    assert s.meta_credits == 350 && meta_rank(s, MU_REROLL) == 1
+    assert purchase_meta(mut s, MU_REROLL)
+    assert s.meta_credits == 250 && meta_rank(s, MU_REROLL) == 2
+    assert purchase_meta(mut s, MU_REROLL)
+    assert s.meta_credits == 80 && meta_rank(s, MU_REROLL) == 3
+    assert !purchase_meta(mut s, MU_REROLL)
+    // Unaffordable at 39 credits.
+    s.meta_credits = 39
+    assert !purchase_meta(mut s, MU_AFTERBURNER)
+    assert !can_buy_meta(s, MU_GUNS)   // 60 > 39
+    s.meta_credits = 599
+    assert purchase_meta(mut s, MU_GUNS)  // 60
+    assert s.meta_credits == 539
+
+    // Ships: select locked ship buys it; insufficient funds refused.
+    let t = State.new()
+    t.meta_credits = 400
+    clear_events(mut t)
+    assert select_ship(mut t, 1u32)
+    assert t.meta_credits == 150 && t.ship_selected == 1 && t.ships_unlocked == 3
+    assert count_ev(t, EV_SHIP_SELECT) == 1 && ev_at(t, 0).a == 1
+    assert !select_ship(mut t, 1u32)         // already selected: clean
+    assert !select_ship(mut t, 2u32)         // 600 > 150
+    assert t.meta_credits == 150 && t.ship_selected == 1 && (t.ships_unlocked & 4) == 0
+    assert !select_ship(mut t, 3u32) && !select_ship(mut t, 99u32)
+    assert select_ship(mut t, 0u32)          // free, unlocked
+    assert t.ship_selected == 0 && t.meta_credits == 150
+    assert !select_ship(mut t, 0u32)
+    t.meta_credits = 600
+    assert select_ship(mut t, 2u32)
+    assert t.meta_credits == 0 && t.ship_selected == 2 && t.ships_unlocked == 7
+    assert count_ev(t, EV_SHIP_SELECT) == 3
+
+    // Ship + meta modifiers at run start.
+    t.meta_credits = 1000
+    assert purchase_meta(mut t, MU_FRAME)
+    assert purchase_meta(mut t, MU_FRAME)
+    assert purchase_meta(mut t, MU_SHIELD)
+    assert meta_rank(t, MU_FRAME) == 2 && meta_rank(t, MU_SHIELD) == 1
+    assert start_run(mut t, SHIP_PHANTOM, 0u32)
+    assert t.ship_class == 2 && t.run_ship == 2 && t.seed == DEFAULT_SEED
+    assert t.hull_max == 65 + 20 && t.hull == 85
+    assert t.shield_max == 35 + 8 && t.shield == 43
+    assert t.dash_cd_max_ms == 1430
+    assert fire_interval_ms(t) == 176
+
+    let j = State.new()
+    j.ships_unlocked = 3
+    j.ship_selected = 1
+    assert start_run(mut j, SHIP_JUGGERNAUT, 9u32)
+    assert j.hull_max == 130 && j.shield_max == 60 && j.hull == 130 && j.shield == 60
+    assert move_speed_px_s(j) == 184       // 215 * 86%
+    assert bolt_damage(j, 100) == 12       // 10 * 120%
+    assert j.dash_cd_max_ms == 2200 && j.rerolls == 1
+    // Meta damage bonus applies live: Overcharged Guns rank 2 (+10%).
+    j.meta_ranks = 2u32 << (MU_GUNS * 4)
+    assert dmg_pct(j) == 120 * 110 / 100
+    assert bolt_damage(j, 100) == 13
+}
+
+test "unit: events, kills, pickups, event queue cap" {
+    let s = fresh_run(101)
+    s.spawn_timer_ms = 1000000
+    clear_events(mut s)
+    // 70 events into a 64-slot ring: overflow drops the newest.
+    for i in 0..70u32 {
+        emit(mut s, EV_REROLL, i.to_u8(), 0, 0, 0, i)
+    }
+    assert s.ev_count == 64
+    assert ev_at(s, 0).a == 0 && ev_at(s, 63).a == 63
+    clear_events(mut s)
+
+    // Kill a scout right in front of the player, collect its orb.
+    tick(mut s, 0u32)   // fires a pulse
+    spawn_enemy(mut s, EN_SCOUT, s.px + 50 * SUB, s.py)
+    for _ in 0..60 { tick(mut s, 0u32) }
+    assert s.kills == 1
+    assert s.xp == 3 && s.credits_earned == 2
+    assert count_ev(s, EV_HIT) >= 1 && count_ev(s, EV_KILL) == 1 && count_ev(s, EV_PICKUP) == 1
+    let (has_k, ke) = find_ev(s, EV_KILL)
+    assert has_k && ke.a == 0 && ke.b == 3 && ke.c == 2
+    let (has_p, pe) = find_ev(s, EV_PICKUP)
+    assert has_p && pe.a == 0 && pe.b == 3 && pe.c == 3
+    let (has_h, he) = find_ev(s, EV_HIT)
+    assert has_h && he.a == KIND_ENEMY && he.c == 0
+}
+
+test "unit: tick determinism (two seeds, scripted kiter inputs)" {
+    let a = fresh_run(777)
+    let b = fresh_run(777)
+    for _ in 0..2400 {
+        if a.mode == MODE_LEVEL_UP { bot_choose(mut a, BOT_KITER) }
+        if b.mode == MODE_LEVEL_UP { bot_choose(mut b, BOT_KITER) }
+        if a.mode == MODE_RUN && b.mode == MODE_RUN {
+            let (buttons, adx, ady) = kiter_input(a)
+            apply_aim_packed(mut a, pack_aim_px(adx / SUB, ady / SUB))
+            apply_aim_packed(mut b, pack_aim_px(adx / SUB, ady / SUB))
+            tick(mut a, buttons)
+            tick(mut b, buttons)
+        } else if a.mode != b.mode {
+            assert false
+        }
+    }
+    assert a.mode == b.mode
+    assert snap_bytes(a) == snap_bytes(b)
+    assert a.kills == b.kills && a.level == b.level && a.xp == b.xp
+    // Different seed diverges.
+    let c = fresh_run(778)
+    for _ in 0..2400 {
+        if c.mode == MODE_LEVEL_UP { bot_choose(mut c, BOT_KITER) }
+        if c.mode == MODE_RUN {
+            let (buttons, adx, ady) = kiter_input(c)
+            apply_aim_packed(mut c, pack_aim_px(adx / SUB, ady / SUB))
+            tick(mut c, buttons)
+        }
+    }
+    assert snap_bytes(a) != snap_bytes(c)
+}

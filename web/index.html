@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#03070b">
+  <title>VoidLance</title>
+  <link rel="preload" href="fonts/elv-pixels-10.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="fonts/elv-pixels-12.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="fonts/elv-pixels-14.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="viewport">
+    <div id="stage" data-mode="0">
+
+      <!-- ── arena ─────────────────────────────────────────────────────── -->
+      <canvas id="game-canvas" width="1280" height="720" aria-label="VoidLance arena: your ship at the centre, hostiles in red, pickups in gold"></canvas>
+      <div id="lens" aria-hidden="true"></div>
+
+      <!-- ── HUD (visible whenever data-mode is not 0) ─────────────────── -->
+      <div id="hud">
+        <section id="hud-vitals" class="hud-cluster" aria-label="Ship status">
+          <div class="bar-row">
+            <span class="hud-label">HULL</span>
+            <div class="bar bar-hull"><i id="hull-fill" style="width:100%"></i></div>
+            <span class="hud-num" id="hull-num">80</span>
+          </div>
+          <div class="bar-row">
+            <span class="hud-label">SHIELD</span>
+            <div class="bar bar-shield"><i id="shield-fill" style="width:100%"></i></div>
+            <span class="hud-num" id="shield-num">40</span>
+          </div>
+          <div class="bar-row dash-row">
+            <span class="hud-label">DASH</span>
+            <div class="bar bar-dash"><i id="dash-fill" style="width:100%"></i></div>
+            <span class="dash-state" id="dash-state">READY</span>
+          </div>
+        </section>
+
+        <section id="hud-sector" class="hud-cluster" aria-label="Sector progress">
+          <div class="sector-top">
+            <span id="sector-label" class="sector-label">SECTOR 1 / 3</span>
+            <span id="sector-phase" class="sector-phase">WAVE</span>
+            <span id="sector-timer" class="sector-timer">1:00</span>
+          </div>
+          <div class="bar bar-wave when-wave"><i id="wave-fill" style="width:0%"></i></div>
+          <div class="boss-box when-boss">
+            <div class="boss-top">
+              <span id="boss-name" class="boss-name">ASH WARDEN</span>
+              <span id="boss-pct" class="boss-pct">100%</span>
+            </div>
+            <div class="bar bar-boss"><i id="boss-fill" style="width:100%"></i></div>
+          </div>
+        </section>
+
+        <section id="hud-run" class="hud-cluster" aria-label="Run stats">
+          <div class="run-row">
+            <span class="run-stat"><i>KILLS</i><b id="stat-kills">0</b></span>
+            <span class="run-stat"><i>CREDITS</i><b id="stat-credits" class="is-gold">0</b></span>
+            <span class="run-stat"><i>TIME</i><b id="stat-time">0:00</b></span>
+          </div>
+          <div class="xp-row">
+            <span id="level-num" class="level-num">LV 1</span>
+            <div class="bar bar-xp"><i id="xp-fill" style="width:0%"></i></div>
+            <span id="reroll-count" class="reroll-chip" title="Rerolls left">×1</span>
+          </div>
+        </section>
+
+        <div id="hud-keys" class="keys-strip" aria-hidden="true">
+          <span><b class="kbd">WASD</b> MOVE</span>
+          <span><b class="kbd">MOUSE</b> AIM</span>
+          <span><b class="kbd">SPACE</b> DASH</span>
+          <span><b class="kbd">P</b> PAUSE</span>
+          <span><b class="kbd">M</b> MUTE</span>
+        </div>
+      </div>
+
+      <button id="sound-toggle" class="sound-btn" type="button" aria-pressed="true" aria-label="Sound on. Press M to mute.">
+        <span class="snd-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span id="snd-label">SOUND ON</span>
+        <span class="kbd" aria-hidden="true">M</span>
+      </button>
+
+      <!-- ── title ─────────────────────────────────────────────────────── -->
+      <section id="title-screen" class="overlay" aria-label="VoidLance title screen">
+        <div class="title-left">
+          <div class="title-kicker"><i class="kicker-mark" aria-hidden="true"></i><span id="title-kicker">TWIN-STICK SURVIVOR</span></div>
+          <h1 id="title-logo" aria-label="VoidLance">
+            <span class="logo-top" id="title-logo-top">VOID</span>
+            <span class="logo-bottom" id="title-logo-bottom">LANCE</span>
+          </h1>
+          <div class="title-rule" aria-hidden="true"><i></i></div>
+          <p class="title-tag" id="title-tagline">ONE SHIP. THREE SECTORS.
+NO BACKUP.</p>
+          <p class="title-note" id="title-note">AUTO-FIRE IS ON. YOU STEER, AIM, AND DASH.</p>
+
+          <div class="title-record" aria-label="Service record">
+            <span><i>RUNS</i><b id="meta-runs">0</b></span>
+            <span><i>WINS</i><b id="meta-wins">0</b></span>
+            <span><i>BEST SECTOR</i><b id="meta-best-sector">—</b></span>
+            <span><i>FASTEST WIN</i><b id="meta-best-time">—</b></span>
+          </div>
+
+          <button id="btn-start" class="btn btn-primary btn-xl" type="button">
+            <span class="btn-mark" aria-hidden="true"></span>
+            <span class="btn-text" id="btn-start-label">START RUN</span>
+            <span class="btn-sub" aria-hidden="true">ENTER</span>
+          </button>
+        </div>
+
+        <div class="title-right">
+          <div class="title-bar">
+            <span class="title-bar-note">DRYDOCK // LOADOUT</span>
+            <div class="credits-chip" title="Banked at run end">
+              <span>CREDITS</span>
+              <b id="title-credits">0</b>
+            </div>
+          </div>
+
+          <section id="ship-picker" aria-label="Select ship">
+            <h2 class="panel-title">
+              <span id="ship-picker-title">SELECT SHIP</span>
+              <i class="panel-rule" aria-hidden="true"></i>
+            </h2>
+            <div id="ship-cards">
+
+              <button class="ship-card is-selected" id="ship-0" type="button" data-ship="0" aria-pressed="true">
+                <span class="ship-art" aria-hidden="true">
+                  <img class="ship-hull" src="assets/ships/ship_small_body.png" alt="">
+                  <img class="ship-gun" src="assets/ships/ship_gun_dual_green.png" alt="">
+                </span>
+                <span class="ship-body">
+                  <span class="ship-head"><b class="ship-name" id="ship-0-name">INTERCEPTOR</b><i class="ship-role" id="ship-0-role">BALANCED</i></span>
+                  <span class="ship-stats">
+                    <span class="ship-stat"><i>HULL</i><span class="mini"><b id="ship-0-hull" style="width:62%"></b></span><em id="ship-0-hull-num">80</em></span>
+                    <span class="ship-stat"><i>SHLD</i><span class="mini"><b id="ship-0-shield" style="width:67%"></b></span><em id="ship-0-shield-num">40</em></span>
+                    <span class="ship-stat"><i>SPEED</i><span class="mini"><b id="ship-0-speed" style="width:81%"></b></span><em id="ship-0-speed-num">100%</em></span>
+                    <span class="ship-stat"><i>GUNS</i><span class="mini"><b id="ship-0-dmg" style="width:83%"></b></span><em id="ship-0-dmg-num">100%</em></span>
+                  </span>
+                </span>
+                <span class="ship-state" id="ship-0-btn">SELECTED</span>
+              </button>
+
+              <button class="ship-card is-locked" id="ship-1" type="button" data-ship="1" aria-pressed="false">
+                <span class="ship-art" aria-hidden="true">
+                  <img class="ship-hull" src="assets/ships/ship_medium_body.png" alt="">
+                  <img class="ship-gun" src="assets/ships/ship_big_gun_dual.png" alt="">
+                </span>
+                <span class="ship-body">
+                  <span class="ship-head"><b class="ship-name" id="ship-1-name">JUGGERNAUT</b><i class="ship-role" id="ship-1-role">HEAVY</i></span>
+                  <span class="ship-stats">
+                    <span class="ship-stat"><i>HULL</i><span class="mini"><b id="ship-1-hull" style="width:100%"></b></span><em id="ship-1-hull-num">130</em></span>
+                    <span class="ship-stat"><i>SHLD</i><span class="mini"><b id="ship-1-shield" style="width:100%"></b></span><em id="ship-1-shield-num">60</em></span>
+                    <span class="ship-stat"><i>SPEED</i><span class="mini"><b id="ship-1-speed" style="width:69%"></b></span><em id="ship-1-speed-num">86%</em></span>
+                    <span class="ship-stat"><i>GUNS</i><span class="mini"><b id="ship-1-dmg" style="width:100%"></b></span><em id="ship-1-dmg-num">120%</em></span>
+                  </span>
+                </span>
+                <span class="ship-state" id="ship-1-btn">UNLOCK 250</span>
+              </button>
+
+              <button class="ship-card is-locked" id="ship-2" type="button" data-ship="2" aria-pressed="false">
+                <span class="ship-art" aria-hidden="true">
+                  <img class="ship-hull" src="assets/ships/ship_small_b_body.png" alt="">
+                  <img class="ship-gun" src="assets/ships/ship_gun_gray.png" alt="">
+                </span>
+                <span class="ship-body">
+                  <span class="ship-head"><b class="ship-name" id="ship-2-name">PHANTOM</b><i class="ship-role" id="ship-2-role">GLASS DART</i></span>
+                  <span class="ship-stats">
+                    <span class="ship-stat"><i>HULL</i><span class="mini"><b id="ship-2-hull" style="width:50%"></b></span><em id="ship-2-hull-num">65</em></span>
+                    <span class="ship-stat"><i>SHLD</i><span class="mini"><b id="ship-2-shield" style="width:58%"></b></span><em id="ship-2-shield-num">35</em></span>
+                    <span class="ship-stat"><i>SPEED</i><span class="mini"><b id="ship-2-speed" style="width:100%"></b></span><em id="ship-2-speed-num">124%</em></span>
+                    <span class="ship-stat"><i>GUNS</i><span class="mini"><b id="ship-2-dmg" style="width:83%"></b></span><em id="ship-2-dmg-num">100%</em></span>
+                  </span>
+                </span>
+                <span class="ship-state" id="ship-2-btn">UNLOCK 600</span>
+              </button>
+
+            </div>
+          </section>
+
+          <section id="meta-shop" aria-label="Permanent upgrades">
+            <h2 class="panel-title">
+              <span id="meta-shop-title">REFIT BAY</span>
+              <em class="panel-sub">PERMANENT UPGRADES</em>
+              <i class="panel-rule" aria-hidden="true"></i>
+            </h2>
+            <div id="meta-rows">
+
+              <div class="meta-row" id="meta-row-0" data-meta="0">
+                <span class="meta-idx" aria-hidden="true">01</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-0-name">REINFORCED FRAME</span><span class="pips" id="meta-0-pips" data-max="5" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-0-desc">+10 STARTING HULL</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-0" type="button" data-meta="0" aria-label="Buy Reinforced Frame"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-0-cost">40</b></button>
+              </div>
+
+              <div class="meta-row" id="meta-row-1" data-meta="1">
+                <span class="meta-idx" aria-hidden="true">02</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-1-name">SHIELD MATRIX</span><span class="pips" id="meta-1-pips" data-max="5" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-1-desc">+8 STARTING SHIELD</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-1" type="button" data-meta="1" aria-label="Buy Shield Matrix"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-1-cost">40</b></button>
+              </div>
+
+              <div class="meta-row" id="meta-row-2" data-meta="2">
+                <span class="meta-idx" aria-hidden="true">03</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-2-name">OVERCHARGED GUNS</span><span class="pips" id="meta-2-pips" data-max="5" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-2-desc">+5% ALL DAMAGE</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-2" type="button" data-meta="2" aria-label="Buy Overcharged Guns"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-2-cost">60</b></button>
+              </div>
+
+              <div class="meta-row" id="meta-row-3" data-meta="3">
+                <span class="meta-idx" aria-hidden="true">04</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-3-name">AFTERBURNER</span><span class="pips" id="meta-3-pips" data-max="5" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-3-desc">+4% MOVE SPEED</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-3" type="button" data-meta="3" aria-label="Buy Afterburner"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-3-cost">40</b></button>
+              </div>
+
+              <div class="meta-row" id="meta-row-4" data-meta="4">
+                <span class="meta-idx" aria-hidden="true">05</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-4-name">SCAVENGER</span><span class="pips" id="meta-4-pips" data-max="5" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-4-desc">+10% CREDITS</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-4" type="button" data-meta="4" aria-label="Buy Scavenger"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-4-cost">50</b></button>
+              </div>
+
+              <div class="meta-row" id="meta-row-5" data-meta="5">
+                <span class="meta-idx" aria-hidden="true">06</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-5-name">REROLL MODULE</span><span class="pips" id="meta-5-pips" data-max="3" aria-hidden="true"><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-5-desc">+1 STARTING REROLL</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-5" type="button" data-meta="5" aria-label="Buy Reroll Module"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-5-cost">50</b></button>
+              </div>
+
+              <div class="meta-row" id="meta-row-6" data-meta="6">
+                <span class="meta-idx" aria-hidden="true">07</span>
+                <div class="meta-info">
+                  <div class="meta-head"><span class="meta-name" id="meta-6-name">HEAD START</span><span class="pips" id="meta-6-pips" data-max="4" aria-hidden="true"><i></i><i></i><i></i><i></i></span></div>
+                  <div class="meta-desc" id="meta-6-desc">+8% XP GAIN</div>
+                </div>
+                <button class="meta-buy" id="btn-meta-6" type="button" data-meta="6" aria-label="Buy Head Start"><span class="meta-buy-label">BUY</span><b class="meta-cost" id="meta-6-cost">40</b></button>
+              </div>
+
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- ── level up ──────────────────────────────────────────────────── -->
+      <section id="levelup-screen" class="overlay" hidden aria-label="Level up">
+        <div class="lu-head">
+          <div class="lu-kicker" id="lu-kicker">LEVEL 2</div>
+          <h2 class="lu-title" id="lu-title">CHOOSE AN UPGRADE</h2>
+          <div class="lu-pending" id="lu-pending" hidden>+1 MORE WAITING</div>
+        </div>
+
+        <div id="offer-cards">
+          <button class="offer-card" id="offer-0" type="button" data-slot="0" data-upg="0">
+            <span class="offer-hot" aria-hidden="true">1</span>
+            <span class="offer-tag" id="offer-0-tag">NEW</span>
+            <span class="offer-sigil" aria-hidden="true"><i></i></span>
+            <span class="offer-name" id="offer-0-name">TWIN CANNON</span>
+            <span class="pips" id="offer-0-pips" data-max="4" aria-hidden="true"><i class="on"></i><i></i><i></i><i></i><i></i></span>
+            <span class="offer-effect" id="offer-0-effect">+1 FORWARD BOLT LANE</span>
+            <span class="offer-take" aria-hidden="true">TAKE IT</span>
+          </button>
+
+          <button class="offer-card" id="offer-1" type="button" data-slot="1" data-upg="3">
+            <span class="offer-hot" aria-hidden="true">2</span>
+            <span class="offer-tag" id="offer-1-tag">NEW</span>
+            <span class="offer-sigil" aria-hidden="true"><i></i></span>
+            <span class="offer-name" id="offer-1-name">RAPID FIRE</span>
+            <span class="pips" id="offer-1-pips" data-max="5" aria-hidden="true"><i class="on"></i><i></i><i></i><i></i><i></i></span>
+            <span class="offer-effect" id="offer-1-effect">FIRE INTERVAL ×0.88</span>
+            <span class="offer-take" aria-hidden="true">TAKE IT</span>
+          </button>
+
+          <button class="offer-card" id="offer-2" type="button" data-slot="2" data-upg="6">
+            <span class="offer-hot" aria-hidden="true">3</span>
+            <span class="offer-tag" id="offer-2-tag">NEW</span>
+            <span class="offer-sigil" aria-hidden="true"><i></i></span>
+            <span class="offer-name" id="offer-2-name">SHIELD CAPACITOR</span>
+            <span class="pips" id="offer-2-pips" data-max="5" aria-hidden="true"><i class="on"></i><i></i><i></i><i></i><i></i></span>
+            <span class="offer-effect" id="offer-2-effect">+12 MAX SHIELD
++2/S REGEN</span>
+            <span class="offer-take" aria-hidden="true">TAKE IT</span>
+          </button>
+        </div>
+
+        <div class="lu-foot">
+          <button id="btn-reroll" class="btn btn-ghost reroll-btn" type="button">
+            <span class="reroll-mark" aria-hidden="true"></span>
+            <span id="reroll-label">REROLL</span>
+            <b id="reroll-left">×1</b>
+            <span class="kbd" aria-hidden="true">R</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- ── pause ─────────────────────────────────────────────────────── -->
+      <section id="pause-screen" class="overlay overlay-center" hidden aria-label="Paused">
+        <div class="pause-card">
+          <div class="pause-kicker" id="pause-kicker">RUN SUSPENDED</div>
+          <h2 class="pause-title" id="pause-title">PAUSED</h2>
+          <div class="pause-rule" aria-hidden="true"></div>
+          <div class="pause-actions">
+            <button id="btn-resume" class="btn btn-primary" type="button"><span>RESUME</span><span class="kbd" aria-hidden="true">P</span></button>
+            <button id="btn-abandon" class="btn btn-danger" type="button"><span>ABANDON RUN</span></button>
+          </div>
+          <p class="pause-note" id="pause-note">ABANDON BANKS CREDITS AND ENDS THE RUN.</p>
+        </div>
+      </section>
+
+      <!-- ── death / victory summary ───────────────────────────────────── -->
+      <section id="summary-screen" class="overlay overlay-center summary dead" hidden aria-label="Run summary">
+        <div class="sum-card">
+          <div class="sum-kicker" id="sum-kicker">RUN ENDED · SECTOR 1 OF 3</div>
+          <h2 class="sum-title" id="sum-title">SIGNAL LOST</h2>
+          <p class="sum-line" id="sum-line">HULL GAVE OUT. THE VOID DIDN'T NOTICE.</p>
+          <div class="sum-rule" aria-hidden="true"></div>
+          <dl class="sum-stats">
+            <div><dt>SECTOR REACHED</dt><dd id="sum-sector">1 / 3</dd></div>
+            <div><dt>TIME</dt><dd id="sum-time">0:00</dd></div>
+            <div><dt>LEVEL</dt><dd id="sum-level">1</dd></div>
+            <div><dt>KILLS</dt><dd id="sum-kills">0</dd></div>
+            <div class="is-gold"><dt>CREDITS BANKED</dt><dd id="sum-credits">+0</dd></div>
+            <div><dt>BOSSES DOWN</dt><dd id="sum-bosses">0</dd></div>
+          </dl>
+          <div class="sum-actions">
+            <button id="btn-retry" class="btn btn-primary btn-wide" type="button"><span id="btn-retry-label">RETRY</span></button>
+            <button id="btn-to-title" class="btn btn-ghost" type="button"><span>TITLE</span></button>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <!-- compact (portrait / phone) dock: only shown while #viewport.compact -->
+    <aside id="mobile-note" aria-label="VoidLance needs a keyboard and mouse and is best played on a desktop">
+      <div class="mn-rail" aria-hidden="true"><span>VOIDLANCE // DOCKED</span><span>1280 × 720</span></div>
+      <div class="mn-body">
+        <i class="mn-mark" aria-hidden="true"></i>
+        <p class="mn-main"><span>NEEDS KEYBOARD</span> <span>+ MOUSE</span></p>
+        <span class="mn-rule" aria-hidden="true"></span>
+        <p class="mn-sub">BEST ON DESKTOP</p>
+      </div>
+    </aside>
+  </div>
+
+  <script src="content.js"></script>
+  <script src="scene.js"></script>
+  <!-- Lane D wiring loads after the copy and the renderer: -->
+  <script src="wasm_adapter.js"></script>
+  <script src="audio.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>

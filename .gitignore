@@ -1,0 +1,11 @@
+# Blood build / test artifacts (if any land in the tree)
+*.wasm.tmp
+/target/
+/store/
+
+# Local web verification output that is regenerated on every run
+web/screenshots/tmp/
+
+# Editor / OS noise
+*.swp
+.DS_Store

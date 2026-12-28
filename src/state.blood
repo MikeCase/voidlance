@@ -1,0 +1,906 @@
+namespace voidlance
+
+// ---------------------------------------------------------------------------
+// Shape of the game (CONTRACT.md §2-§3; tuned numbers in DESIGN.md)
+// ---------------------------------------------------------------------------
+
+pub const UPGRADE_COUNT: u32 = 10
+pub const META_UPGRADE_COUNT: u32 = 7
+pub const SHIP_COUNT: u32 = 3
+pub const ENEMY_KINDS: u32 = 4
+pub const SECTOR_COUNT: u32 = 3
+pub const OFFER_COUNT: u32 = 3
+
+// Modes.
+pub const MODE_TITLE: u32 = 0
+pub const MODE_RUN: u32 = 1
+pub const MODE_LEVEL_UP: u32 = 2
+pub const MODE_DEAD: u32 = 3
+pub const MODE_VICTORY: u32 = 4
+
+// Commands (game_step).
+pub const CMD_INPUT: u32 = 0
+pub const CMD_CHOOSE: u32 = 1
+pub const CMD_REROLL: u32 = 2
+pub const CMD_START: u32 = 3
+pub const CMD_BUY_META: u32 = 4
+pub const CMD_SELECT_SHIP: u32 = 5
+pub const CMD_ABANDON: u32 = 6
+pub const CMD_DISMISS: u32 = 7
+
+// Input button bits.
+pub const BTN_UP: u32 = 1
+pub const BTN_DOWN: u32 = 2
+pub const BTN_LEFT: u32 = 4
+pub const BTN_RIGHT: u32 = 8
+pub const BTN_DASH: u32 = 16
+
+// Event types (0..18).
+pub const EV_SHOT: u8 = 0
+pub const EV_HIT: u8 = 1
+pub const EV_KILL: u8 = 2
+pub const EV_PLAYER_HIT: u8 = 3
+pub const EV_DASH: u8 = 4
+pub const EV_PICKUP: u8 = 5
+pub const EV_LEVEL_UP: u8 = 6
+pub const EV_BOSS_SPAWN: u8 = 7
+pub const EV_BOSS_DOWN: u8 = 8
+pub const EV_SECTOR_CLEAR: u8 = 9
+pub const EV_VICTORY: u8 = 10
+pub const EV_DEATH: u8 = 11
+pub const EV_UPGRADE: u8 = 12
+pub const EV_REROLL: u8 = 13
+pub const EV_BUY_META: u8 = 14
+pub const EV_SHIP_SELECT: u8 = 15
+pub const EV_RUN_START: u8 = 16
+pub const EV_ENEMY_SHOT: u8 = 17
+pub const EV_SHIELD_BREAK: u8 = 18
+
+// Entity kinds (game_entities records).
+pub const KIND_PLAYER: u8 = 0
+pub const KIND_PBULLET: u8 = 1
+pub const KIND_EBULLET: u8 = 2
+pub const KIND_ENEMY: u8 = 3
+pub const KIND_ORB: u8 = 4
+pub const KIND_MISSILE: u8 = 5
+
+// Player bullet subtypes / SHOT weapon codes.
+pub const W_PULSE: u8 = 0
+pub const W_SPREAD: u8 = 1
+pub const W_REAR: u8 = 2
+pub const W_MISSILE: u8 = 3
+
+// Enemy bullet subtypes.
+pub const EB_LASER: u8 = 0
+pub const EB_RADIAL: u8 = 1
+pub const EB_MISSILE: u8 = 2
+pub const EB_ORB: u8 = 3
+
+// Enemy kinds.
+pub const EN_SCOUT: u32 = 0
+pub const EN_FIGHTER: u32 = 1
+pub const EN_CRUISER: u32 = 2
+pub const EN_BOSS: u32 = 3
+
+// In-run upgrade ids.
+pub const UP_TWIN: u32 = 0
+pub const UP_SPREAD: u32 = 1
+pub const UP_PIERCE: u32 = 2
+pub const UP_RAPID: u32 = 3
+pub const UP_MISSILE: u32 = 4
+pub const UP_REAR: u32 = 5
+pub const UP_SHIELD: u32 = 6
+pub const UP_HULL: u32 = 7
+pub const UP_THRUST: u32 = 8
+pub const UP_TRACTOR: u32 = 9
+
+/// Max rank per in-run upgrade id.
+pub const UPGRADE_MAX_RANKS: [u32; 10] = [4, 4, 3, 5, 3, 2, 5, 5, 4, 3]
+
+// Meta upgrade ids.
+pub const MU_FRAME: u32 = 0
+pub const MU_SHIELD: u32 = 1
+pub const MU_GUNS: u32 = 2
+pub const MU_AFTERBURNER: u32 = 3
+pub const MU_SCAVENGER: u32 = 4
+pub const MU_REROLL: u32 = 5
+pub const MU_HEADSTART: u32 = 6
+
+/// Max rank per meta upgrade id.
+pub const META_MAX_RANKS: [u32; 7] = [5, 5, 5, 5, 5, 3, 4]
+
+// Ships.
+pub const SHIP_INTERCEPTOR: u32 = 0
+pub const SHIP_JUGGERNAUT: u32 = 1
+pub const SHIP_PHANTOM: u32 = 2
+
+// ---------------------------------------------------------------------------
+// Fixed units
+// ---------------------------------------------------------------------------
+//
+// Internally positions are i32 in 1/256 px ("sub-units") so speeds in px/s
+// keep sub-pixel resolution (1 px/s = 0.256 sub/tick). The snapshot and the
+// entity/event records convert to 1/16 px by round-to-nearest.
+
+pub const TICK_MS: u32 = 16
+pub const MAX_CATCHUP: u32 = 4
+pub const SNAPSHOT_BYTES: u64 = 512
+pub const META_BLOB_BYTES: u64 = 1024
+pub const ENTITY_RECORD_BYTES: u32 = 16
+pub const EVENT_RECORD_BYTES: u32 = 12
+pub const MAX_ENTITIES: u32 = 256
+pub const MAX_EVENTS: u32 = 64
+pub const EVENT_TYPE_COUNT: u32 = 19
+
+/// Sub-units per pixel.
+pub const SUB: i32 = 256
+/// Sub-units per 1/16 px (the snapshot / entity / event unit).
+pub const FP16: i32 = 16
+
+pub const WORLD_W: i32 = 1600 * SUB
+pub const WORLD_H: i32 = 900 * SUB
+
+// Entity storage caps.
+pub const MAX_ENEMIES: u32 = 80
+pub const MAX_PBULLETS: u32 = 160
+pub const MAX_EBULLETS: u32 = 128
+pub const MAX_ORBS: u32 = 128
+pub const MAX_MISSILES: u32 = 12
+pub const ENEMY_ALIVE_CAP: u32 = 70
+
+// Player tuning.
+pub const PLAYER_RADIUS: i32 = 11 * SUB
+pub const PLAYER_BASE_SPEED_PX_S: i32 = 215
+pub const PLAYER_BASE_FIRE_MS: u32 = 200
+pub const FIRE_INTERVAL_FLOOR_MS: u32 = 90
+pub const BOLT_BASE_DMG: i32 = 10
+pub const BOLT_SPEED_PX_S: i32 = 560
+pub const SPREAD_SPEED_PX_S: i32 = 500
+pub const REAR_SPEED_PX_S: i32 = 500
+pub const BOLT_LIFE_MS: u32 = 950
+pub const SPREAD_LIFE_MS: u32 = 760
+pub const PLAYER_BULLET_R: i32 = 4 * SUB
+pub const SPREAD_DMG_PCT: i32 = 70
+pub const REAR_DMG_PCT: i32 = 70
+pub const LANE_SPACING: i32 = 10 * SUB
+pub const MISSILE_SPEED_PX_S: i32 = 300
+pub const MISSILE_LIFE_MS: u32 = 4000
+pub const MISSILE_DMG: i32 = 26
+pub const MISSILE_SPLASH: i32 = 36 * SUB
+pub const MISSILE_CD_MS: u32 = 2400
+pub const MISSILE_HOMING_STEER: i32 = 205 // of 1024 per tick
+pub const MISSILE_R: i32 = 6 * SUB
+pub const MISSILE_MUZZLE: i32 = 14 * SUB
+
+pub const SHIELD_DELAY_MS: u32 = 2400
+pub const SHIELD_REGEN_BASE: i32 = 2
+pub const SHIELD_REGEN_PER_RANK: i32 = 2
+pub const SHIELD_CAP_MAX: i32 = 12
+pub const HULL_PLATE_MAX: i32 = 20
+pub const HULL_PLATE_HEAL: i32 = 20
+pub const IFRAMES_MS: u32 = 650
+pub const DASH_MS: u32 = 140
+pub const DASH_IFRAMES_MS: u32 = 260
+pub const DASH_CD_BASE_MS: u32 = 2200
+pub const DASH_SPEED_PCT: i32 = 300
+pub const TRACTOR_MAGNET_BASE: i32 = 60 * SUB
+pub const TRACTOR_MAGNET_RANK: i32 = 28 // percent per rank
+pub const TRACTOR_XP_RANK: i32 = 10 // percent per rank
+pub const ORB_PICKUP_R: i32 = 20 * SUB
+pub const ORB_SPEED_PX_S: i32 = 260
+pub const ORB_SPEED_PX_S2: i32 = 520
+
+// Enemy tuning additions (not in the meta table).
+pub const FIGHTER_RANGE_MIN: i32 = 240 * SUB
+pub const FIGHTER_RANGE_MAX: i32 = 320 * SUB
+pub const FIGHTER_BOLT_SPEED_PX_S: i32 = 260
+pub const FIGHTER_BOLT_LIFE_MS: u32 = 4000
+pub const CRUISER_ORB_SPEED_PX_S: i32 = 180
+pub const CRUISER_ORB_LIFE_MS: u32 = 5200
+pub const BOSS_SPREAD_SPEED_PX_S: i32 = 240
+pub const BOSS_SPREAD_LIFE_MS: u32 = 5200
+pub const BOSS_ORB_SPEED_PX_S: i32 = 190
+pub const BOSS_ORB_LIFE_MS: u32 = 6000
+pub const BOSS_MISSILE_SPEED_PX_S: i32 = 150
+pub const BOSS_MISSILE_LIFE_MS: u32 = 6000
+pub const BOSS_MISSILE_DMG: i32 = 16
+pub const BOSS_PHASE2_PCT: u32 = 72
+pub const ENEMY_BULLET_R: i32 = 4 * SUB
+pub const ENEMY_FLASH_MS: u16 = 80
+pub const BOSS_RADIAL_MS: u32 = 2600
+pub const BOSS_MISSILES_MS: u32 = 3400
+
+// Rewards.
+pub const SECTOR_CLEAR_BASE: u32 = 35
+pub const BOSS_BONUS: u32 = 60
+pub const VICTORY_BONUS: u32 = 120
+pub const SECTOR_CLEAR_HEAL: i32 = 15
+pub const LULL_MS: u32 = 2000
+
+// Wave director tuning (DESIGN.md).
+pub const SPAWN_INTERVAL_START_MS: u32 = 1100
+pub const SPAWN_INTERVAL_END_MS: u32 = 380
+pub const SPAWN_MIN_PLAYER_DIST: i32 = 180 * SUB
+pub const SPAWN_EDGE_MARGIN: i32 = 24 * SUB
+pub const SPAWN_ATTEMPTS: u32 = 8
+
+/// Default run seed when CMD_START passes 0.
+pub const DEFAULT_SEED: u32 = 0x564F4944
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// In-run upgrade max rank (0 for an unknown id).
+pub fn upgrade_max_rank(id: u32) -> u32 {
+    if id < UPGRADE_COUNT { UPGRADE_MAX_RANKS[id.to_u64()] } else { 0 }
+}
+
+/// Meta upgrade max rank (0 for an unknown id).
+pub fn meta_max_rank(id: u32) -> u32 {
+    if id < META_UPGRADE_COUNT { META_MAX_RANKS[id.to_u64()] } else { 0 }
+}
+
+/// Cost of the next rank of meta upgrade `id` when `rank` are owned; 0 when
+/// unknown or out of range.
+pub fn meta_cost(id: u32, rank: u32) -> u32 {
+    match id {
+        0 => match rank { 0 => 40, 1 => 70, 2 => 110, 3 => 160, 4 => 220, _ => 0 },
+        1 => match rank { 0 => 40, 1 => 70, 2 => 110, 3 => 160, 4 => 220, _ => 0 },
+        2 => match rank { 0 => 60, 1 => 100, 2 => 150, 3 => 210, 4 => 280, _ => 0 },
+        3 => match rank { 0 => 40, 1 => 70, 2 => 110, 3 => 160, 4 => 220, _ => 0 },
+        4 => match rank { 0 => 50, 1 => 90, 2 => 140, 3 => 200, 4 => 270, _ => 0 },
+        5 => match rank { 0 => 50, 1 => 100, 2 => 170, _ => 0 },
+        6 => match rank { 0 => 40, 1 => 80, 2 => 140, 3 => 200, _ => 0 },
+        _ => 0,
+    }
+}
+
+/// Ship unlock cost in credits (0 for the free Interceptor).
+pub fn ship_unlock_cost(id: u32) -> u32 {
+    match id { 0 => 0, 1 => 250, 2 => 600, _ => 0 }
+}
+
+pub fn ship_hull(id: u32) -> i32 {
+    match id { 0 => 80, 1 => 130, 2 => 65, _ => 80 }
+}
+
+pub fn ship_shield(id: u32) -> i32 {
+    match id { 0 => 40, 1 => 60, 2 => 35, _ => 40 }
+}
+
+pub fn ship_speed_pct(id: u32) -> i32 {
+    match id { 0 => 100, 1 => 86, 2 => 124, _ => 100 }
+}
+
+pub fn ship_dmg_pct(id: u32) -> i32 {
+    match id { 0 => 100, 1 => 120, 2 => 100, _ => 100 }
+}
+
+pub fn ship_fire_pct(id: u32) -> i32 {
+    match id { 0 => 100, 1 => 100, 2 => 88, _ => 100 }
+}
+
+/// Dash cooldown in ms (Phantom is 65% of the 2200 ms base).
+pub fn ship_dash_cd_ms(id: u32) -> u32 {
+    match id { 0 => 2200, 1 => 2200, 2 => 1430, _ => 2200 }
+}
+
+pub fn enemy_base_hp(kind: u32) -> i32 {
+    match kind { 0 => 14, 1 => 32, 2 => 115, _ => 900 }
+}
+
+pub fn enemy_xp(kind: u32) -> u32 {
+    match kind { 0 => 3, 1 => 6, 2 => 16, _ => 70 }
+}
+
+pub fn enemy_radius_px(kind: u32) -> i32 {
+    match kind { 0 => 11, 1 => 13, 2 => 21, _ => 38 }
+}
+
+pub fn enemy_contact(kind: u32) -> i32 {
+    match kind { 0 => 7, 1 => 9, 2 => 11, _ => 18 }
+}
+
+pub fn enemy_speed_px_s(kind: u32) -> i32 {
+    match kind { 0 => 135, 1 => 95, 2 => 52, _ => 46 }
+}
+
+pub fn enemy_fire_ms(kind: u32) -> u32 {
+    match kind { 0 => 0, 1 => 1500, 2 => 2400, _ => 1100 }
+}
+
+pub fn enemy_bullet_damage(kind: u32) -> i32 {
+    match kind { 0 => 0, 1 => 8, 2 => 9, _ => 10 }
+}
+
+pub fn enemy_credit(kind: u32) -> u32 {
+    match kind { 0 => 2, 1 => 4, 2 => 8, _ => 80 }
+}
+
+pub fn sector_wave_ms(sector: u32) -> u64 {
+    match sector { 1 => 75000, 2 => 85000, _ => 95000 }
+}
+
+pub fn sector_boss_hp(sector: u32) -> i32 {
+    match sector { 1 => 1400, 2 => 3000, _ => 5000 }
+}
+
+pub fn sector_credit_bonus(sector: u32) -> u32 {
+    if sector >= 1 && sector <= SECTOR_COUNT { SECTOR_CLEAR_BASE * sector } else { 0 }
+}
+
+pub fn sector_hp_pct(sector: u32) -> i32 {
+    match sector { 1 => 100, 2 => 140, _ => 185 }
+}
+
+pub fn sector_dmg_pct(sector: u32) -> i32 {
+    match sector { 1 => 100, 2 => 115, _ => 130 }
+}
+
+/// Spawn HP of enemy `kind` in `sector` (boss HP comes from the sector table).
+pub fn enemy_hp_for(kind: u32, sector: u32) -> i32 {
+    if kind == EN_BOSS {
+        sector_boss_hp(sector)
+    } else {
+        let v = enemy_base_hp(kind) * sector_hp_pct(sector) / 100
+        if v < 1 { 1 } else { v }
+    }
+}
+
+/// Contact damage of enemy `kind` in `sector`.
+pub fn enemy_contact_for(kind: u32, sector: u32) -> i32 {
+    let v = enemy_contact(kind) * sector_dmg_pct(sector) / 100
+    if v < 1 { 1 } else { v }
+}
+
+/// Bullet damage of enemy `kind` in `sector`.
+pub fn enemy_bullet_dmg_for(kind: u32, sector: u32) -> i32 {
+    let v = enemy_bullet_damage(kind) * sector_dmg_pct(sector) / 100
+    if v < 1 { 1 } else { v }
+}
+
+/// XP needed to advance from `level` to `level + 1`.
+pub fn xp_next_for(level: u32) -> u32 {
+    let l = if level >= 1 { (level - 1).to_u64() } else { 0u64 }
+    (12u64 + 8u64 * l + 2u64 * l * l).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Entities (in-State storage; all fixed-size, Copy + Eq)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Enemy {
+    pub alive: u8
+    pub kind: u8
+    pub flash_ms: u16
+    pub x: i32
+    pub y: i32
+    pub vx: i32
+    pub vy: i32
+    pub hp: i32
+    pub max_hp: i32
+    pub fire_cd: u32
+    pub fire_cd2: u32
+    pub fire_cd3: u32
+    pub hit_stamp: u32
+}
+
+@derive(Copy, Eq)
+pub struct PBullet {
+    pub alive: u8
+    pub sub: u8
+    pub life_ms: u16
+    pub x: i32
+    pub y: i32
+    pub vx: i32
+    pub vy: i32
+    pub dmg: i32
+    pub pierce: i32
+    pub stamp: u32
+}
+
+@derive(Copy, Eq)
+pub struct EBullet {
+    pub alive: u8
+    pub sub: u8
+    pub life_ms: u16
+    pub dmg: i32
+    pub x: i32
+    pub y: i32
+    pub vx: i32
+    pub vy: i32
+}
+
+@derive(Copy, Eq)
+pub struct Orb {
+    pub alive: u8
+    pub sub: u8
+    pub x: i32
+    pub y: i32
+    pub vx: i32
+    pub vy: i32
+    pub xp: u32
+}
+
+@derive(Copy, Eq)
+pub struct Missile {
+    pub alive: u8
+    pub life_ms: u16
+    pub x: i32
+    pub y: i32
+    pub vx: i32
+    pub vy: i32
+    pub dmg: i32
+    pub target: i32
+}
+
+/// Event record (12 bytes as packed by game_events): x/y in 1/16 px.
+@derive(Copy, Eq)
+pub struct Ev {
+    pub ty: u8
+    pub a: u8
+    pub b: u16
+    pub x: i16
+    pub y: i16
+    pub c: u32
+}
+
+pub fn zero_enemy() -> Enemy {
+    Enemy { alive: 0, kind: 0, flash_ms: 0, x: 0, y: 0, vx: 0, vy: 0, hp: 0, max_hp: 0,
+        fire_cd: 0, fire_cd2: 0, fire_cd3: 0, hit_stamp: 0 }
+}
+
+pub fn zero_pbullet() -> PBullet {
+    PBullet { alive: 0, sub: 0, life_ms: 0, x: 0, y: 0, vx: 0, vy: 0, dmg: 0, pierce: 0, stamp: 0 }
+}
+
+pub fn zero_ebullet() -> EBullet {
+    EBullet { alive: 0, sub: 0, life_ms: 0, dmg: 0, x: 0, y: 0, vx: 0, vy: 0 }
+}
+
+pub fn zero_orb() -> Orb {
+    Orb { alive: 0, sub: 0, x: 0, y: 0, vx: 0, vy: 0, xp: 0 }
+}
+
+pub fn zero_missile() -> Missile {
+    Missile { alive: 0, life_ms: 0, x: 0, y: 0, vx: 0, vy: 0, dmg: 0, target: -1 }
+}
+
+pub fn zero_ev() -> Ev {
+    Ev { ty: 0, a: 0, b: 0, x: 0, y: 0, c: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct State {
+    // Run / snapshot-facing scalars.
+    pub mode: u32
+    pub sector: u32
+    pub ship_class: u32
+    pub run_time_ms: u64
+    pub sector_time_ms: u64
+    pub kills: u32
+    pub level: u32
+    pub xp: u32
+    pub xp_next: u32
+    pub credits_earned: u32
+    pub pending_levels: u32
+    pub rerolls: u32
+    pub flags: u32
+    pub boss_hp: i32
+    pub boss_max_hp: i32
+
+    // Meta progression.
+    pub meta_credits: u64
+    pub meta_ranks: u32
+    pub ships_unlocked: u32
+    pub ship_selected: u32
+    pub runs: u32
+    pub wins: u32
+    pub best_sector: u32
+    pub meta_bosses: u32
+    pub best_time_ms: u64
+    pub total_kills: u64
+    pub lifetime_credits: u64
+
+    // Last run summary.
+    pub last_kills: u32
+    pub last_sector: u32
+    pub last_credits: u32
+    pub last_victory: u32
+    pub last_time_ms: u64
+    pub last_level: u32
+    pub last_bosses: u32
+
+    // Player (x/y in sub-units).
+    pub px: i32
+    pub py: i32
+    pub pvx: i32
+    pub pvy: i32
+    pub hull: i32
+    pub hull_max: i32
+    pub shield: i32
+    pub shield_max: i32
+    pub dash_cd_ms: u32
+    pub dash_cd_max_ms: u32
+    pub invuln_ms: u32
+    pub fire_cd_ms: u32
+    pub missile_cd_ms: u32
+    pub dash_timer_ms: u32
+    pub dash_dir_x: i32
+    pub dash_dir_y: i32
+    pub since_damage_ms: u32
+    pub regen_acc_ms: u32
+    pub aim_x: i32
+    pub aim_y: i32
+    pub dash_charges: u32
+
+    // Run internals (not in the snapshot).
+    pub seed: u32
+    pub run_ship: u32
+    pub rng: u64
+    pub upgrades: [u32; 10]
+    pub offers: [u32; 3]
+    pub bosses_killed: u32
+    pub spawn_timer_ms: u32
+    pub spawn_index: u32
+    pub lull_ms: u32
+    pub stamp: u32
+
+    // Entities.
+    pub enemies: [Enemy; 80]
+    pub pbullets: [PBullet; 160]
+    pub ebullets: [EBullet; 128]
+    pub orbs: [Orb; 128]
+    pub missiles: [Missile; 12]
+
+    // Event ring (cap 64, overflow drops new events).
+    pub evs: [Ev; 64]
+    pub ev_head: u32
+    pub ev_count: u32
+}
+
+/// Fresh state: title screen, zeroed meta (Interceptor unlocked + selected).
+pub fn State.new() -> State {
+    State {
+        mode: MODE_TITLE,
+        sector: 1,
+        ship_class: 0,
+        run_time_ms: 0,
+        sector_time_ms: 0,
+        kills: 0,
+        level: 1,
+        xp: 0,
+        xp_next: xp_next_for(1),
+        credits_earned: 0,
+        pending_levels: 0,
+        rerolls: 0,
+        flags: 0,
+        boss_hp: 0,
+        boss_max_hp: 0,
+        meta_credits: 0,
+        meta_ranks: 0,
+        ships_unlocked: 1,
+        ship_selected: 0,
+        runs: 0,
+        wins: 0,
+        best_sector: 0,
+        meta_bosses: 0,
+        best_time_ms: 0,
+        total_kills: 0,
+        lifetime_credits: 0,
+        last_kills: 0,
+        last_sector: 0,
+        last_credits: 0,
+        last_victory: 0,
+        last_time_ms: 0,
+        last_level: 0,
+        last_bosses: 0,
+        px: WORLD_W / 2,
+        py: WORLD_H / 2,
+        pvx: 0,
+        pvy: 0,
+        hull: 0,
+        hull_max: 0,
+        shield: 0,
+        shield_max: 0,
+        dash_cd_ms: 0,
+        dash_cd_max_ms: 0,
+        invuln_ms: 0,
+        fire_cd_ms: 0,
+        missile_cd_ms: 0,
+        dash_timer_ms: 0,
+        dash_dir_x: 0,
+        dash_dir_y: 0,
+        since_damage_ms: SHIELD_DELAY_MS,
+        regen_acc_ms: 0,
+        aim_x: 1024,
+        aim_y: 0,
+        dash_charges: 0,
+        seed: DEFAULT_SEED,
+        run_ship: 0,
+        rng: 1,
+        upgrades: [0; 10],
+        offers: [0; 3],
+        bosses_killed: 0,
+        spawn_timer_ms: SPAWN_INTERVAL_START_MS,
+        spawn_index: 0,
+        lull_ms: 0,
+        stamp: 1,
+        enemies: [zero_enemy(); 80],
+        pbullets: [zero_pbullet(); 160],
+        ebullets: [zero_ebullet(); 128],
+        orbs: [zero_orb(); 128],
+        missiles: [zero_missile(); 12],
+        evs: [zero_ev(); 64],
+        ev_head: 0,
+        ev_count: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integer helpers (checked arithmetic safe: callers keep values in range)
+// ---------------------------------------------------------------------------
+
+pub fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+pub fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i16(v: i32) -> i16 {
+    if v < -32768 { -32768i16 } else if v > 32767 { 32767i16 } else { v.to_i16() }
+}
+
+pub fn clamp_u8(v: i32) -> u8 {
+    if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+/// Integer square root (floor). Newton iteration; clamps the seed for huge
+/// inputs so `v + 1` and the intermediate never overflow.
+pub fn isqrt_u64(v: u64) -> u64 {
+    if v == 0 { return 0 }
+    if v >= (1u64 << 62) { return 1u64 << 31 }
+    let g = v
+    let y = (g + 1) / 2
+    while y < g {
+        g = y
+        y = (g + v / g) / 2
+    }
+    g
+}
+
+/// Squared distance between two sub-unit points.
+pub fn dist2(ax: i32, ay: i32, bx: i32, by: i32) -> i64 {
+    let dx = (ax.to_i64()) - (bx.to_i64())
+    let dy = (ay.to_i64()) - (by.to_i64())
+    dx * dx + dy * dy
+}
+
+/// Q10 unit direction (1024 = 1.0) from an integer delta; (0, 0) for a zero
+/// delta.
+pub fn norm_q10(dx: i64, dy: i64) -> (i32, i32) {
+    if dx == 0 && dy == 0 { return (0, 0) }
+    let len = isqrt_u64((dx * dx + dy * dy).to_u64()).to_i64()
+    if len == 0 { return (0, 0) }
+    let x = (dx * 1024 / len).to_i32()
+    let y = (dy * 1024 / len).to_i32()
+    (x, y)
+}
+
+/// Per-tick velocity in sub-units for a Q10 direction and a px/s speed:
+/// dir/1024 * speed px/s * 256 sub/px * 16 ms/1000 ms = dir * speed / 250.
+pub fn dir_vel(dir_x: i32, dir_y: i32, speed_px_s: i32) -> (i32, i32) {
+    let vx = (dir_x.to_i64() * speed_px_s.to_i64() / 250).to_i32()
+    let vy = (dir_y.to_i64() * speed_px_s.to_i64() / 250).to_i32()
+    (vx, vy)
+}
+
+/// Rotate a Q10 vector by (cos, sin) Q10.
+pub fn rot_q10(dx: i32, dy: i32, c: i32, s: i32) -> (i32, i32) {
+    let rx = ((dx.to_i64() * c.to_i64() - dy.to_i64() * s.to_i64()) / 1024).to_i32()
+    let ry = ((dx.to_i64() * s.to_i64() + dy.to_i64() * c.to_i64()) / 1024).to_i32()
+    (rx, ry)
+}
+
+/// Multiply `v` by `pct / 100` (floor, min `floor_min`). i64 intermediate.
+pub fn pct_of(v: i32, pct: i32) -> i32 {
+    (v.to_i64() * pct.to_i64() / 100).to_i32()
+}
+
+/// Round-to-nearest sub-units -> 1/16 px (for snapshots, entities, events).
+pub fn to_fp16(v: i32) -> i32 {
+    if v >= 0 { (v + 8) / 16 } else { (v - 8) / 16 }
+}
+
+/// 1/16 px -> sub-units.
+pub fn from_fp16(v: i32) -> i32 { v * 16 }
+
+pub fn max_dist2_i64(r: i32) -> i64 {
+    r.to_i64() * r.to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// PRNG — splitmix64, deterministic across native / wasm (wrapping u64)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn rng_mix(z0: u64) -> u64 {
+    let z = z0 + 0x9E3779B97F4A7C15u64
+    let z2 = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    let z3 = (z2 ^ (z2 >> 27)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31)
+}
+
+@overflow(wrap)
+pub fn seed_rng(seed: u32) -> u64 {
+    let v = rng_mix(seed.to_u64() * 0x9E3779B97F4A7C15u64 + 0x1234ABCDu64)
+    if v == 0 { 1u64 } else { v }
+}
+
+/// Next u32 from the state PRNG (top 32 bits of splitmix64).
+pub fn rng_u32(mut s: State) -> u32 {
+    let v = rng_mix(s.rng)
+    s.rng = v
+    (v >> 32).to_u32()
+}
+
+/// Uniform-ish integer in 0..n (0 when n == 0).
+pub fn rng_range(mut s: State, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    let r = rng_u32(mut s)
+    ((r.to_u64() * n.to_u64()) >> 32).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+pub fn upgrade_rank(s: State, id: u32) -> u32 {
+    if id < UPGRADE_COUNT { s.upgrades[id.to_u64()] } else { 0 }
+}
+
+pub fn meta_rank(s: State, id: u32) -> u32 {
+    if id < META_UPGRADE_COUNT { (s.meta_ranks >> (id * 4)) & 0xF } else { 0 }
+}
+
+pub fn ship_is_unlocked(s: State, id: u32) -> bool {
+    id < SHIP_COUNT && (s.ships_unlocked & (1u32 << id)) != 0
+}
+
+pub fn boss_is_active(s: State) -> bool { (s.flags & 1) != 0 }
+
+pub fn count_alive_enemies(s: State) -> u32 {
+    let n: u32 = 0
+    for i in 0..MAX_ENEMIES {
+        if s.enemies[i.to_u64()].alive != 0 { n += 1 }
+    }
+    n
+}
+
+pub fn count_alive_enemies_regular(s: State) -> u32 {
+    let n: u32 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 && e.kind != EN_BOSS.to_u8() { n += 1 }
+    }
+    n
+}
+
+/// Index of the live boss enemy, or -1.
+pub fn boss_index(s: State) -> i32 {
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 && e.kind == EN_BOSS.to_u8() { return i.to_i32() }
+    }
+    -1
+}
+
+/// Push one event into the ring; drops new events when the queue is full.
+pub fn emit(mut s: State, ty: u8, a: u8, b: u16, xs: i32, ys: i32, c: u32) {
+    if s.ev_count >= MAX_EVENTS { return }
+    let at = (s.ev_head + s.ev_count) % MAX_EVENTS
+    s.evs[at.to_u64()] = Ev {
+        ty: ty,
+        a: a,
+        b: b,
+        x: clamp_i16(to_fp16(xs)),
+        y: clamp_i16(to_fp16(ys)),
+        c: c,
+    }
+    s.ev_count += 1
+}
+
+pub fn clear_events(mut s: State) {
+    s.ev_head = 0
+    s.ev_count = 0
+}
+
+// ---------------------------------------------------------------------------
+// Player derived stats (ship + meta + upgrades)
+// ---------------------------------------------------------------------------
+
+/// Effective damage percent: ship dmg x Overcharged Guns.
+pub fn dmg_pct(s: State) -> i32 {
+    ship_dmg_pct(s.ship_class) * (100 + 5 * meta_rank(s, MU_GUNS).to_i32()) / 100
+}
+
+/// Effective move speed in px/s (ship x Afterburner x Thruster).
+pub fn move_speed_px_s(s: State) -> i32 {
+    let base = PLAYER_BASE_SPEED_PX_S.to_i64() * ship_speed_pct(s.ship_class).to_i64() / 100
+    let with_meta = base * (100 + 4 * meta_rank(s, MU_AFTERBURNER).to_i32()).to_i64() / 100
+    let with_thr = with_meta * (100 + 10 * upgrade_rank(s, UP_THRUST).to_i32()).to_i64() / 100
+    if with_thr < 1 { 1 } else { with_thr.to_i32() }
+}
+
+/// Auto-fire interval in ms: 200 * ship fire% x 0.88 per Rapid Fire rank,
+/// floor 90 ms.
+pub fn fire_interval_ms(s: State) -> u32 {
+    let base = (PLAYER_BASE_FIRE_MS.to_i64() * ship_fire_pct(s.ship_class).to_i64() / 100).to_i32()
+    let n = upgrade_rank(s, UP_RAPID)
+    let cur = base
+    let i: u32 = 0
+    while i < n {
+        cur = cur * 88 / 100
+        i += 1
+    }
+    let v = max_u32(cur.to_u32(), FIRE_INTERVAL_FLOOR_MS)
+    v
+}
+
+/// Dash cooldown in ms: ship base x 0.88 per Thruster rank.
+pub fn dash_cd_ms(s: State) -> u32 {
+    let base = ship_dash_cd_ms(s.ship_class).to_i64()
+    let n = upgrade_rank(s, UP_THRUST)
+    let cur = base
+    let i: u32 = 0
+    while i < n {
+        cur = cur * 88 / 100
+        i += 1
+    }
+    if cur < 100 { 100 } else { cur.to_u32() }
+}
+
+/// Shield regen in points per second: 2 + 2 per Shield Capacitor rank.
+pub fn shield_regen_per_s(s: State) -> i32 {
+    SHIELD_REGEN_BASE + SHIELD_REGEN_PER_RANK * upgrade_rank(s, UP_SHIELD).to_i32()
+}
+
+/// XP gain percent: 100 + 10 per Tractor Beam rank + 8 per Head Start rank.
+pub fn xp_gain_pct(s: State) -> i32 {
+    100 + TRACTOR_XP_RANK * upgrade_rank(s, UP_TRACTOR).to_i32()
+        + 8 * meta_rank(s, MU_HEADSTART).to_i32()
+}
+
+/// Magnet radius in sub-units: 60 px x (100 + 28 per Tractor rank)%.
+pub fn magnet_radius(s: State) -> i32 {
+    (TRACTOR_MAGNET_BASE.to_i64() * (100 + TRACTOR_MAGNET_RANK * upgrade_rank(s, UP_TRACTOR).to_i32()).to_i64()
+        / 100).to_i32()
+}
+
+/// Credit percent: 100 + 10 per Scavenger rank.
+pub fn credit_pct(s: State) -> i32 {
+    100 + 10 * meta_rank(s, MU_SCAVENGER).to_i32()
+}
+
+/// Bolt damage for a `pct`-of-base bolt (100 pulse, 70 spread/rear).
+pub fn bolt_damage(s: State, pct: i32) -> i32 {
+    let base = BOLT_BASE_DMG.to_i64() * dmg_pct(s).to_i64() / 100
+    let pierced = base * (100 + 12 * upgrade_rank(s, UP_PIERCE).to_i32()).to_i64() / 100
+    let v = pierced * pct.to_i64() / 100
+    if v < 1 { 1 } else { v.to_i32() }
+}
+
+/// Missile damage (26 x ship dmg x Overcharged Guns).
+pub fn missile_damage(s: State) -> i32 {
+    let v = MISSILE_DMG.to_i64() * dmg_pct(s).to_i64() / 100
+    if v < 1 { 1 } else { v.to_i32() }
+}

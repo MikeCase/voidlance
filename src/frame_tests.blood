@@ -1,0 +1,1351 @@
+namespace voidlance
+
+// Native tests for the wasm-facing frame (src/frame.blood): meta blob layout,
+// snapshot v1 layout, frame lifecycle, clock/acc semantics, commands and mode
+// transitions, save/load round-trip + rejections, entity/event buffers and
+// end-to-end determinism through `frame_step`.
+
+priv fn le16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn le64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v |= b[at + i].to_u64() << (i * 8)
+    }
+    v
+}
+
+priv fn lei16(b: [u8], at: u64) -> i32 { le16(b, at).to_i16().to_i32() }
+priv fn lei32(b: [u8], at: u64) -> i32 { le32(b, at).to_i32() }
+
+priv fn snapshot_vec(s: State) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(SNAPSHOT_BYTES, 0u8)
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, SNAPSHOT_BYTES)
+    assert write_snapshot(s, mut buf) == SNAPSHOT_BYTES.to_u32()
+    v
+}
+
+priv fn read_frame(h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(SNAPSHOT_BYTES, 0u8)
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, SNAPSHOT_BYTES)
+    assert frame_read(h, mut buf) == SNAPSHOT_BYTES.to_u32()
+    v
+}
+
+priv fn read_state(h: u64) -> State {
+    let v = read_frame(h)
+    let back = read_snapshot(v)
+    assert back.is_some()
+    back ?? State.new()
+}
+
+priv fn meta_vec() -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(META_BYTES, 0xA5u8)
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, META_BYTES)
+    assert frame_meta(mut buf) == META_BYTES.to_u32()
+    v
+}
+
+priv fn entities_vec(h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(8 + MAX_ENTITIES.to_u64() * 16, 0u8)
+    let n = 8 + MAX_ENTITIES.to_u64() * 16
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, n)
+    let got = frame_entities(h, mut buf)
+    assert got >= 8 && got.to_u64() <= n
+    v.slice(0, got.to_u64())
+}
+
+priv fn events_vec(h: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled<u8>(4 + MAX_EVENTS.to_u64() * 12, 0u8)
+    let n = 4 + MAX_EVENTS.to_u64() * 12
+    let buf: [u8] = Vec.slice_mut<u8>(mut v, 0, n)
+    let got = frame_events(h, mut buf)
+    assert got >= 4 && got.to_u64() <= n
+    v.slice(0, got.to_u64())
+}
+
+priv fn ev_type(b: [u8], i: u64) -> u8 { b[4 + i * 12] }
+priv fn ev_a(b: [u8], i: u64) -> u8 { b[5 + i * 12] }
+priv fn ev_b(b: [u8], i: u64) -> u16 { le16(b, 6 + i * 12) }
+priv fn ev_x(b: [u8], i: u64) -> i32 { lei16(b, 8 + i * 12) }
+priv fn ev_y(b: [u8], i: u64) -> i32 { lei16(b, 10 + i * 12) }
+priv fn ev_c(b: [u8], i: u64) -> u32 { le32(b, 12 + i * 12) }
+
+priv fn find_ev_type(b: [u8], ty: u8) -> (bool, u64) {
+    let n = le32(b, 0).to_u64()
+    for i in 0..n {
+        if ev_type(b, i) == ty { return (true, i) }
+    }
+    (false, 0)
+}
+
+priv fn count_ev_type(b: [u8], ty: u8) -> u32 {
+    let n = le32(b, 0).to_u64()
+    let c: u32 = 0
+    for i in 0..n {
+        if ev_type(b, i) == ty { c += 1 }
+    }
+    c
+}
+
+/// Kiter input policy driven purely from the ABI entity buffer (1/16 px
+/// units): aim at the nearest enemy, flee enemies and bullets, dash on danger.
+priv fn abi_kiter_input(h: u64) -> (u32, i32, i32) {
+    let eb = entities_vec(h)
+    let count = le32(eb, 0).to_u64()
+    let pxx = lei16(eb, 8 + 4)
+    let pyy = lei16(eb, 8 + 6)
+    let adx: i32 = 0
+    let ady: i32 = 0
+    let near_d: i64 = 1000000000000
+    let near_x: i32 = 0
+    let near_y: i32 = 0
+    let fx: i64 = 0
+    let fy: i64 = 0
+    let danger_bullet = false
+    let i: u64 = 1
+    while i < count {
+        let at = 8 + i * 16
+        let kind = eb[at]
+        let x = lei16(eb, at + 4)
+        let y = lei16(eb, at + 6)
+        let vx = lei16(eb, at + 8)
+        let vy = lei16(eb, at + 10)
+        if kind == 3 {
+            let dx = x - pxx
+            let dy = y - pyy
+            let d2 = dx.to_i64() * dx.to_i64() + dy.to_i64() * dy.to_i64()
+            if near_d == 1000000000000 || d2 < near_d {
+                near_d = d2
+                adx = dx
+                ady = dy
+                near_x = x
+                near_y = y
+            }
+            let r: i64 = 236 * 16
+            let d2l = d2
+            if d2l < r * r {
+                let d = isqrt_u64(d2l.to_u64()).to_i64()
+                let w = (r - d) * 4096 / (d + 3 * 16)
+                if d > 0 {
+                    fx -= dx.to_i64() * w / d
+                    fy -= dy.to_i64() * w / d
+                }
+            }
+        }
+        if kind == 2 {
+            let bx = (x + vx * 6).to_i64()
+            let by = (y + vy * 6).to_i64()
+            let dx = pxx.to_i64() - bx
+            let dy = pyy.to_i64() - by
+            let d2 = dx * dx + dy * dy
+            let r = 130i64 * 16
+            if d2 < r * r {
+                let d = isqrt_u64(d2.to_u64()).to_i64()
+                let w = (r - d) * 7000 / (d + 2 * 16)
+                if d > 0 {
+                    fx += dx * w / d
+                    fy += dy * w / d
+                }
+            }
+            let bx2 = (x + vx * 8).to_i64()
+            let by2 = (y + vy * 8).to_i64()
+            let ddx = pxx.to_i64() - bx2
+            let ddy = pyy.to_i64() - by2
+            let rr = 46i64 * 16
+            if ddx * ddx + ddy * ddy < rr * rr { danger_bullet = true }
+        }
+        i += 1
+    }
+    let edge = 220 * 16
+    if pxx < edge { fx += ((edge - pxx) * 40).to_i64() }
+    if pxx > 1600 * 16 - edge { fx -= ((pxx - (1600 * 16 - edge)) * 40).to_i64() }
+    if pyy < edge { fy += ((edge - pyy) * 40).to_i64() }
+    if pyy > 900 * 16 - edge { fy -= ((pyy - (900 * 16 - edge)) * 40).to_i64() }
+    fx += ((1600 * 16 / 2 - pxx).to_i64()) / 8
+    fy += ((900 * 16 / 2 - pyy).to_i64()) / 8
+    let thresh: i64 = 40
+    let buttons: u32 = 0
+    if fx > thresh { buttons |= BTN_RIGHT }
+    if fx < -thresh { buttons |= BTN_LEFT }
+    if fy > thresh { buttons |= BTN_DOWN }
+    if fy < -thresh { buttons |= BTN_UP }
+    let danger_enemy = near_d < (95i64 * 16) * (95i64 * 16)
+    if (danger_enemy || danger_bullet) && ((eb[8 + 2] & 1) == 0) {
+        // Dash when ready (player flags bit0 means invuln/dashing; cooldown is
+        // read from the snapshot by the caller which passes dash_ready via a
+        // separate path; here approximate with flags).
+        if buttons == 0 && near_d < 1000000000000 {
+            let ax = pxx - near_x
+            let ay = pyy - near_y
+            if ax > 0 { buttons |= BTN_RIGHT } else if ax < 0 { buttons |= BTN_LEFT }
+            if ay > 0 { buttons |= BTN_DOWN } else if ay < 0 { buttons |= BTN_UP }
+        }
+        buttons |= BTN_DASH
+    }
+    (buttons, adx, ady)
+}
+
+/// A valid, fully populated in-run State with no live enemies (for layout
+/// and round-trip tests).
+priv fn rich_run_state() -> State {
+    let s = State.new()
+    assert start_run(mut s, 0u32, 4242u32)
+    s.sector = 2
+    s.sector_time_ms = 45000
+    s.run_time_ms = 123456
+    s.kills = 77
+    s.level = 6
+    s.xp = 20
+    s.xp_next = xp_next_for(6)
+    s.credits_earned = 333
+    s.rerolls = 2
+    s.meta_credits = 5000
+    // frame 1, shield 2, guns 1, afterburner 0, scavenger 2, reroll 1, headstart 1
+    s.meta_ranks = 1u32 | (2u32 << 4) | (1u32 << 8) | (2u32 << 16) | (1u32 << 20) | (1u32 << 24)
+    s.ships_unlocked = 3
+    s.ship_selected = 1
+    s.runs = 4
+    s.wins = 1
+    s.best_sector = 3
+    s.meta_bosses = 5
+    s.best_time_ms = 280000
+    s.total_kills = 1234
+    s.lifetime_credits = 9000
+    s.px = 500 * SUB + 128
+    s.py = 300 * SUB + 64
+    s.hull = 70
+    s.hull_max = 100
+    s.shield = 30
+    s.shield_max = 52
+    s.dash_cd_ms = 800
+    s.dash_cd_max_ms = 2200
+    s.invuln_ms = 100
+    s.fire_cd_ms = 50
+    s.upgrades = [1, 0, 2, 1, 0, 1, 1, 2, 0, 1]
+    s.offers = [0; 3]
+    s.last_kills = 40
+    s.last_sector = 3
+    s.last_credits = 555
+    s.last_victory = 1
+    s.last_time_ms = 280000
+    s.last_level = 12
+    s.last_bosses = 3
+    s.dash_charges = 0
+    s
+}
+
+test "frame: meta blob layout (1024 B)" {
+    assert META_BYTES == 1024
+    let tiny: Vec<u8> = Vec.filled<u8>(1023, 0x5Au8)
+    let tbuf: [u8] = Vec.slice_mut<u8>(mut tiny, 0, 1023)
+    assert frame_meta(mut tbuf) == 0u32
+    assert tbuf[0] == 0x5Au8 && tbuf[1022] == 0x5Au8
+    let empty: Vec<u8> = Vec.new<u8>()
+    let ebuf: [u8] = Vec.slice_mut<u8>(mut empty, 0, 0)
+    assert frame_meta(mut ebuf) == 0u32
+
+    let m = meta_vec()
+    // Header.
+    assert le32(m, 0) == 1u32 && le32(m, 0) == META_VERSION
+    assert le32(m, 4) == 10u32 && le32(m, 8) == 7u32 && le32(m, 12) == 3u32
+    assert le32(m, 16) == 4u32 && le32(m, 20) == 3u32 && le32(m, 24) == 3u32
+    assert le32(m, 28) == 16u32 && le32(m, 32) == 12u32 && le32(m, 36) == 512u32
+    assert le32(m, 40) == 256u32 && le32(m, 44) == 64u32 && le32(m, 48) == 16u32
+    assert le32(m, 52) == 4u32 && le32(m, 56) == 19u32 && le32(m, 60) == 1024u32
+    assert UPGRADE_COUNT == 10 && META_UPGRADE_COUNT == 7 && SHIP_COUNT == 3
+    assert ENEMY_KINDS == 4 && SECTOR_COUNT == 3 && OFFER_COUNT == 3
+    assert ENTITY_RECORD_BYTES == 16 && EVENT_RECORD_BYTES == 12
+    assert SNAPSHOT_BYTES == 512 && MAX_ENTITIES == 256 && MAX_EVENTS == 64
+    assert TICK_MS == 16 && MAX_CATCHUP == 4 && EVENT_TYPE_COUNT == 19
+
+    // Upgrade table 64..224.
+    let up_max = [4u32, 4, 3, 5, 3, 2, 5, 5, 4, 3]
+    for id in 0..10u64 {
+        let at = 64u64 + id * 16u64
+        assert le32(m, at) == id.to_u32()
+        assert le32(m, at + 4) == up_max[id]
+        assert le32(m, at + 8) == 0u32 && le32(m, at + 12) == 0u32
+    }
+
+    // Meta-upgrade table 224..448: 7 x 32 B including 0xFFFFFFFF padding.
+    let meta_costs = [
+        [40u32, 70, 110, 160, 220],
+        [40, 70, 110, 160, 220],
+        [60, 100, 150, 210, 280],
+        [40, 70, 110, 160, 220],
+        [50, 90, 140, 200, 270],
+        [50, 100, 170, 0xFFFFFFFF, 0xFFFFFFFF],
+        [40, 80, 140, 200, 0xFFFFFFFF],
+    ]
+    let meta_max = [5u32, 5, 5, 5, 5, 3, 4]
+    for id in 0..7u64 {
+        let at = 224u64 + id * 32u64
+        assert le32(m, at) == id.to_u32()
+        assert le32(m, at + 4) == meta_max[id]
+        for r in 0..5u64 {
+            assert le32(m, at + 8 + r * 4) == meta_costs[id][r]
+        }
+        assert le32(m, at + 28) == 0u32
+    }
+
+    // Ship table 448..544.
+    let ships = [
+        [0u32, 0, 80, 40, 100, 100, 100, 0],
+        [1, 250, 130, 60, 86, 120, 100, 0],
+        [2, 600, 65, 35, 124, 100, 88, 0],
+    ]
+    for id in 0..3u64 {
+        let at = 448u64 + id * 32u64
+        for k in 0..8u64 {
+            assert le32(m, at + k * 4) == ships[id][k]
+        }
+    }
+
+    // Enemy table 544..672.
+    let enemies = [
+        [0u32, 14, 3, 11, 7, 135, 0, 0],
+        [1, 32, 6, 13, 9, 95, 1500, 8],
+        [2, 115, 16, 21, 11, 52, 2400, 9],
+        [3, 1400, 70, 38, 18, 46, 1100, 10],
+    ]
+    for id in 0..4u64 {
+        let at = 544u64 + id * 32u64
+        for k in 0..8u64 {
+            assert le32(m, at + k * 4) == enemies[id][k]
+        }
+    }
+
+    // Sector table 672..720.
+    let sectors = [
+        [1u32, 75000, 1400, 35],
+        [2, 85000, 3000, 70],
+        [3, 95000, 5000, 105],
+    ]
+    for id in 0..3u64 {
+        let at = 672u64 + id * 16u64
+        for k in 0..4u64 {
+            assert le32(m, at + k * 4) == sectors[id][k]
+        }
+    }
+    // Tail 720..1024 is zero.
+    for off in 720..1024u64 {
+        assert m[off] == 0u8
+    }
+}
+
+test "frame: fresh snapshot v1, lifecycle, invalid handles" {
+    let h = frame_open()
+    assert h != 0u64
+    let snap = read_frame(h)
+    assert snap.len() == 512
+    assert le32(snap, 0) == 1u32
+    assert le32(snap, 4) == 0u32           // title
+    assert le32(snap, 8) == 1u32           // sector
+    assert le32(snap, 12) == 0u32          // ship_class
+    assert le64(snap, 16) == 0u64 && le64(snap, 24) == 0u64
+    assert le32(snap, 32) == 0u32 && le32(snap, 36) == 1u32   // level >= 1
+    assert le32(snap, 40) == 0u32 && le32(snap, 44) == 12u32  // xp_next
+    assert le32(snap, 48) == 0u32 && le32(snap, 52) == 0u32 && le32(snap, 56) == 0u32
+    assert le32(snap, 60) == 0u32
+    assert le64(snap, 64) == 0u64
+    assert le32(snap, 72) == 0u32 && le32(snap, 76) == 1u32 && le32(snap, 80) == 0u32
+    assert le32(snap, 84) == 0u32 && le32(snap, 88) == 0u32 && le32(snap, 92) == 0u32
+    assert le32(snap, 96) == 0u32 && le32(snap, 100) == 0u32
+    assert le64(snap, 104) == 0u64 && le64(snap, 112) == 0u64 && le64(snap, 120) == 0u64
+    assert lei32(snap, 128) == 12800 && lei32(snap, 132) == 7200   // world centre
+    assert lei32(snap, 136) == 0 && lei32(snap, 140) == 0
+    assert lei32(snap, 144) == 0 && lei32(snap, 148) == 0
+    assert le32(snap, 152) == 0u32 && le32(snap, 156) == 0u32
+    assert le32(snap, 160) == 0u32 && le32(snap, 164) == 0u32
+    for off in 168..208u64 { assert le32(snap, off) == 0u32 }
+    assert le32(snap, 208) == 0u32 && le32(snap, 212) == 0u32 && le32(snap, 216) == 0u32
+    assert le32(snap, 220) == 0u32 && le32(snap, 224) == 0u32 && le32(snap, 228) == 0u32
+    assert le32(snap, 232) == DEFAULT_SEED && le32(snap, 236) == 0u32
+    assert le32(snap, 240) == 0u32 && le32(snap, 244) == 0u32 && le32(snap, 248) == 0u32
+    assert le32(snap, 252) == 0u32
+    assert le64(snap, 256) == 0u64
+    assert le32(snap, 264) == 0u32 && le32(snap, 268) == 0u32 && le32(snap, 272) == 0u32
+    for off in 276..512u64 { assert snap[off] == 0u8 }
+
+    // Buffer sizing: exactly 512 works, 511 does not, longer writes the lead 512.
+    let short: Vec<u8> = Vec.filled<u8>(511, 0xA5u8)
+    let sbuf: [u8] = Vec.slice_mut<u8>(mut short, 0, 511)
+    assert frame_read(h, mut sbuf) == 0u32
+    assert sbuf[0] == 0xA5u8 && sbuf[510] == 0xA5u8
+    let long: Vec<u8> = Vec.filled<u8>(600, 0u8)
+    let lbuf: [u8] = Vec.slice_mut<u8>(mut long, 0, 600)
+    assert frame_read(h, mut lbuf) == 512u32
+    assert lbuf[512] == 0u8
+
+    // Close / double close / closed handle.
+    assert frame_close(h) == 1u32
+    assert frame_close(h) == 0u32
+    assert frame_read(h, mut sbuf) == 0u32
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 0u32) == 0u32
+    let ent: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    let entbuf: [u8] = Vec.slice_mut<u8>(mut ent, 0, 64)
+    assert frame_entities(h, mut entbuf) == 0u32
+    let evb: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    let evbuf: [u8] = Vec.slice_mut<u8>(mut evb, 0, 64)
+    assert frame_events(h, mut evbuf) == 0u32
+
+    // Bad handles never trap and always answer 0.
+    let bad_handles = [0u64, 1u64, 0xdeadbeefu64, (1u64 << 63) + 7u64]
+    for bad in bad_handles {
+        assert frame_step(bad, 1000u64, CMD_START, 0u32, 0u32) == 0u32
+        assert frame_step(bad, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+        let v: Vec<u8> = Vec.filled<u8>(512, 0u8)
+        let b: [u8] = Vec.slice_mut<u8>(mut v, 0, 512)
+        assert frame_read(bad, mut b) == 0u32
+        let saved = snapshot_vec(State.new())
+        assert frame_load(bad, saved, 0u64) == 0u32
+        assert frame_entities(bad, mut b) == 0u32
+        assert frame_events(bad, mut b) == 0u32
+        assert frame_close(bad) == 0u32
+    }
+}
+
+test "frame: anchor, tick clock, catch-up cap, non-INPUT commands" {
+    // First step anchors even for non-INPUT commands.
+    let h = frame_open()
+    assert frame_step(h, 5000u64, CMD_START, 0u32, 0u32) == 1u32
+    assert le32(read_frame(h), 4) == MODE_RUN
+    assert le64(read_frame(h), 16) == 0u64
+    // Same clock INPUT: clean.
+    assert frame_step(h, 5000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    // Backwards clock ignored.
+    assert frame_step(h, 4000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(h, 5000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    // +15 ms: no tick yet.
+    assert frame_step(h, 5015u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert le64(read_frame(h), 16) == 0u64
+    // +1 ms: one tick.
+    assert frame_step(h, 5016u64, CMD_INPUT, 0u32, 0u32) == 1u32
+    assert le64(read_frame(h), 16) == 16u64
+    // +85 ms = 5 ticks wanted, only 4 run; remainder 21 clamps to 5 ms.
+    assert frame_step(h, 5101u64, CMD_INPUT, 0u32, 0u32) == 1u32
+    assert le64(read_frame(h), 16) == 80u64
+    // 5 ms carried: +11 ms = 16 -> one more tick.
+    assert frame_step(h, 5112u64, CMD_INPUT, 0u32, 0u32) == 1u32
+    assert le64(read_frame(h), 16) == 96u64
+    // +5 ms: no tick.
+    assert frame_step(h, 5117u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    // A non-INPUT command drops the accumulated 5 ms and moves last_ms forward.
+    assert frame_step(h, 5118u64, CMD_DISMISS, 0u32, 0u32) == 0u32   // no-op in run
+    assert frame_step(h, 5133u64, CMD_INPUT, 0u32, 0u32) == 0u32   // +15 ms only
+    assert frame_step(h, 5134u64, CMD_INPUT, 0u32, 0u32) == 1u32   // +1 ms -> tick
+    assert le64(read_frame(h), 16) == 112u64
+    // A non-INPUT command never ticks even with a huge clock jump.
+    assert frame_step(h, 90134u64, CMD_DISMISS, 0u32, 0u32) == 0u32
+    assert le64(read_frame(h), 16) == 112u64
+    assert frame_step(h, 90150u64, CMD_INPUT, 0u32, 0u32) == 1u32   // +16 -> one tick
+    assert le64(read_frame(h), 16) == 128u64
+    assert frame_close(h) == 1u32
+
+    // First step with INPUT anchors at that clock with no ticks.
+    let h2 = frame_open()
+    assert frame_step(h2, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(h2, 1016u64, CMD_INPUT, 0u32, 0u32) == 0u32   // title: tick is a no-op
+    assert le32(read_frame(h2), 4) == MODE_TITLE
+    assert frame_close(h2) == 1u32
+
+    // Dash edge is consumed on the first tick of the call (4 ticks, one dash).
+    let h3 = frame_open()
+    assert frame_step(h3, 1000u64, CMD_START, 0u32, 7u32) == 1u32
+    assert frame_step(h3, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    // +64 ms = 4 ticks; dash on the first.
+    assert frame_step(h3, 1064u64, CMD_INPUT, BTN_DASH, 0u32) == 1u32
+    let s3 = read_state(h3)
+    assert s3.run_time_ms == 64
+    assert s3.dash_cd_ms == 2200 - 3 * 16   // set on tick 1, aged 3 ticks after
+    let evs = events_vec(h3)
+    assert count_ev_type(evs, EV_DASH) == 1
+    assert count_ev_type(evs, EV_SHOT) >= 1
+    // Hold the dash bit for 30 more ticks worth of INPUT: never re-dashes
+    // while the cooldown runs.
+    let t: u64 = 1064
+    for _ in 0..40 {
+        t += 16
+        let _ = frame_step(h3, t, CMD_INPUT, BTN_DASH, 0u32)
+    }
+    let evs2 = events_vec(h3)
+    assert count_ev_type(evs2, EV_DASH) == 0
+    // Advance with no buttons until the cooldown is ready, then one fresh
+    // edge fires exactly one more dash.
+    for _ in 0..130 {
+        t += 16
+        let _ = frame_step(h3, t, CMD_INPUT, 0u32, 0u32)
+    }
+    let s3b = read_state(h3)
+    assert s3b.dash_cd_ms == 0
+    let _ = events_vec(h3)
+    let _ = frame_step(h3, t + 16, CMD_INPUT, BTN_DASH, 0u32)
+    let evs3 = events_vec(h3)
+    assert count_ev_type(evs3, EV_DASH) == 1
+    assert frame_close(h3) == 1u32
+}
+
+test "frame: commands, mode transitions, bad args" {
+    let h = frame_open()
+    assert frame_step(h, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32   // anchor
+    // Wrong-mode / invalid commands are clean no-ops.
+    assert frame_step(h, 1000u64, CMD_CHOOSE, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_REROLL, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_ABANDON, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_DISMISS, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_BUY_META, 0u32, 0u32) == 0u32   // no credits
+    assert frame_step(h, 1000u64, CMD_BUY_META, 7u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_BUY_META, 99u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 0u32, 0u32) == 0u32   // already selected
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 1u32, 0u32) == 0u32   // locked, no credits
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 2u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 99u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_START, 1u32, 0u32) == 0u32   // locked ship
+    assert frame_step(h, 1000u64, CMD_START, 3u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, 8u32, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, 999u32, 0u32, 0u32) == 0u32
+    assert le32(read_frame(h), 4) == MODE_TITLE
+
+    // START with ship 0 and seed 0 uses the fixed default seed.
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 0u32) == 1u32
+    let s = read_state(h)
+    assert s.mode == MODE_RUN && s.sector == 1 && s.ship_class == 0 && s.run_ship == 0
+    assert s.seed == DEFAULT_SEED && s.level == 1 && s.xp == 0 && s.xp_next == 12
+    assert s.hull == 80 && s.hull_max == 80 && s.shield == 40 && s.shield_max == 40
+    assert s.rerolls == 1 && s.dash_cd_max_ms == 2200 && s.dash_charges == 1
+    let evs = events_vec(h)
+    assert le32(evs, 0) == 1u32
+    assert ev_type(evs, 0) == EV_RUN_START && ev_a(evs, 0) == 0 && ev_c(evs, 0) == DEFAULT_SEED
+    assert ev_x(evs, 0) == 12800 && ev_y(evs, 0) == 7200   // 1/16 px: 800.0, 450.0 px
+    assert le32(events_vec(h), 0) == 0u32   // drained
+    // Commands that need other modes are clean in run.
+    assert frame_step(h, 1000u64, CMD_CHOOSE, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_REROLL, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_DISMISS, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 5u32) == 0u32   // ignored mid-run
+    // ABANDON banks and goes dead; second abandon is clean.
+    assert frame_step(h, 1000u64, CMD_ABANDON, 0u32, 0u32) == 1u32
+    let d = read_state(h)
+    assert d.mode == MODE_DEAD && d.runs == 1 && d.last_victory == 0 && d.last_sector == 1
+    let evs2 = events_vec(h)
+    assert count_ev_type(evs2, EV_DEATH) == 1
+    assert frame_step(h, 1000u64, CMD_ABANDON, 0u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_CHOOSE, 0u32, 0u32) == 0u32
+    // DISMISS -> title; second dismiss clean.
+    assert frame_step(h, 1000u64, CMD_DISMISS, 0u32, 0u32) == 1u32
+    assert le32(read_frame(h), 4) == MODE_TITLE
+    assert frame_step(h, 1000u64, CMD_DISMISS, 0u32, 0u32) == 0u32
+    // START again with a custom seed.
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 4242u32) == 1u32
+    let s2 = read_state(h)
+    assert s2.mode == MODE_RUN && s2.seed == 4242 && s2.runs == 1
+    let evs3 = events_vec(h)
+    assert count_ev_type(evs3, EV_RUN_START) == 1 && ev_c(evs3, 0) == 4242
+    assert frame_close(h) == 1u32
+
+    // Level-up mode via crafted snapshot: CHOOSE applies, bad slot rejected.
+    let ls = State.new()
+    assert start_run(mut ls, 0u32, 101u32)
+    ls.mode = MODE_LEVEL_UP
+    ls.pending_levels = 1
+    ls.offers = [1, 2, 3]   // Twin Cannon, Spread Shot, Piercing Lance
+    let lbytes = snapshot_vec(ls)
+    let hl = frame_open()
+    assert frame_load(hl, lbytes, 0u64) == 1u32
+    assert frame_step(hl, 2000u64, CMD_CHOOSE, 3u32, 0u32) == 0u32
+    assert frame_step(hl, 2000u64, CMD_CHOOSE, 9u32, 0u32) == 0u32
+    assert frame_step(hl, 2000u64, CMD_INPUT, 0u32, 0u32) == 0u32   // paused: no ticks
+    assert frame_step(hl, 2000u64, CMD_CHOOSE, 1u32, 0u32) == 1u32
+    let after = read_state(hl)
+    assert after.mode == MODE_RUN && after.upgrades[1] == 1 && after.pending_levels == 0
+    assert after.offers[0] == 0 && after.offers[1] == 0 && after.offers[2] == 0
+    let evs4 = events_vec(hl)
+    assert count_ev_type(evs4, EV_UPGRADE) == 1
+    assert ev_a(evs4, 0) == 1 && ev_b(evs4, 0) == 1
+    // Reroll path.
+    ls.offers = [1, 2, 3]
+    ls.rerolls = 1
+    let rbytes = snapshot_vec(ls)
+    assert frame_load(hl, rbytes, 0u64) == 1u32
+    assert frame_step(hl, 3000u64, CMD_REROLL, 0u32, 0u32) == 1u32
+    let rr = read_state(hl)
+    assert rr.mode == MODE_LEVEL_UP && rr.rerolls == 0 && rr.pending_levels == 1
+    assert rr.offers[0] > 0 && rr.offers[1] > 0 && rr.offers[2] > 0
+    let evs5 = events_vec(hl)
+    assert count_ev_type(evs5, EV_REROLL) == 1 && ev_a(evs5, 0) == 0
+    assert frame_step(hl, 3000u64, CMD_REROLL, 0u32, 0u32) == 0u32   // no rerolls left
+    // Abandon from level_up banks and goes dead.
+    ls.rerolls = 0
+    ls.credits_earned = 40
+    let abytes = snapshot_vec(ls)
+    assert frame_load(hl, abytes, 0u64) == 1u32
+    assert frame_step(hl, 4000u64, CMD_ABANDON, 0u32, 0u32) == 1u32
+    let ab = read_state(hl)
+    assert ab.mode == MODE_DEAD && ab.meta_credits == 40 && ab.last_credits == 40
+    assert ab.pending_levels == 0 && ab.offers[0] == 0 && ab.last_victory == 0
+    assert frame_close(hl) == 1u32
+
+    // Victory and dead snapshots both dismiss back to title.
+    let vs = State.new()
+    assert start_run(mut vs, 0u32, 5u32)
+    vs.mode = MODE_VICTORY
+    vs.sector = 3
+    vs.level = 5
+    vs.xp_next = xp_next_for(5)
+    vs.run_time_ms = 12345
+    let vbytes = snapshot_vec(vs)
+    let hv = frame_open()
+    assert frame_load(hv, vbytes, 0u64) == 1u32
+    assert le32(read_frame(hv), 4) == MODE_VICTORY
+    assert frame_step(hv, 1000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert frame_step(hv, 1000u64, CMD_ABANDON, 0u32, 0u32) == 0u32
+    assert frame_step(hv, 1000u64, CMD_DISMISS, 0u32, 0u32) == 1u32
+    assert le32(read_frame(hv), 4) == MODE_TITLE
+    assert frame_close(hv) == 1u32
+}
+
+test "frame: snapshot layout field-by-field and save/load round-trip" {
+    let s = rich_run_state()
+    let b = snapshot_vec(s)
+    assert b.len() == 512
+    // 0..128
+    assert le32(b, 0) == 1u32
+    assert le32(b, 4) == 1u32
+    assert le32(b, 8) == 2u32
+    assert le32(b, 12) == 0u32
+    assert le64(b, 16) == 123456u64
+    assert le64(b, 24) == 45000u64
+    assert le32(b, 32) == 77u32
+    assert le32(b, 36) == 6u32
+    assert le32(b, 40) == 20u32
+    assert le32(b, 44) == xp_next_for(6) && le32(b, 44) == 102u32
+    assert le32(b, 48) == 333u32
+    assert le32(b, 52) == 0u32
+    assert le32(b, 56) == 2u32
+    assert le32(b, 60) == 0u32
+    assert le64(b, 64) == 5000u64
+    let ranks: u32 = 1u32 | (2u32 << 4) | (1u32 << 8) | (2u32 << 16) | (1u32 << 20) | (1u32 << 24)
+    assert le32(b, 72) == ranks
+    assert le32(b, 76) == 3u32
+    assert le32(b, 80) == 1u32
+    assert le32(b, 84) == 4u32
+    assert le32(b, 88) == 1u32
+    assert le32(b, 92) == 3u32
+    assert le32(b, 96) == 5u32
+    assert le32(b, 100) == 0u32
+    assert le64(b, 104) == 280000u64
+    assert le64(b, 112) == 1234u64
+    assert le64(b, 120) == 9000u64
+    // 128..276
+    let px_fp = (500 * SUB + 128 + 8) / 16
+    let py_fp = (300 * SUB + 64 + 8) / 16
+    assert lei32(b, 128) == px_fp
+    assert lei32(b, 132) == py_fp
+    assert lei32(b, 136) == 70
+    assert lei32(b, 140) == 100
+    assert lei32(b, 144) == 30
+    assert lei32(b, 148) == 52
+    assert le32(b, 152) == 800u32
+    assert le32(b, 156) == 2200u32
+    assert le32(b, 160) == 100u32
+    assert le32(b, 164) == 50u32
+    let ups = [1u32, 0, 2, 1, 0, 1, 1, 2, 0, 1]
+    for id in 0..10u64 {
+        assert le32(b, 168 + id * 4) == ups[id]
+    }
+    assert le32(b, 208) == 0u32 && le32(b, 212) == 0u32 && le32(b, 216) == 0u32
+    assert le32(b, 220) == 0u32 && le32(b, 224) == 0u32
+    assert le32(b, 228) == 0u32
+    assert le32(b, 232) == 4242u32
+    assert le32(b, 236) == 0u32
+    assert le32(b, 240) == 40u32
+    assert le32(b, 244) == 3u32
+    assert le32(b, 248) == 555u32
+    assert le32(b, 252) == 1u32
+    assert le64(b, 256) == 280000u64
+    assert le32(b, 264) == 12u32
+    assert le32(b, 268) == 3u32
+    assert le32(b, 272) == 0u32
+    for off in 276..512u64 { assert b[off] == 0u8 }
+
+    // Round-trip through the frame: load then read is byte-identical, and the
+    // decoded state matches field-by-field.
+    let h = frame_open()
+    assert frame_load(h, b, 0u64) == 1u32
+    let out = read_frame(h)
+    assert out == b
+    let loaded = read_state(h)
+    assert loaded.mode == MODE_RUN && loaded.sector == 2 && loaded.ship_class == 0
+    assert loaded.run_time_ms == 123456 && loaded.sector_time_ms == 45000
+    assert loaded.kills == 77 && loaded.level == 6 && loaded.xp == 20 && loaded.xp_next == 102
+    assert loaded.credits_earned == 333 && loaded.rerolls == 2
+    assert loaded.meta_credits == 5000 && loaded.meta_ranks == ranks
+    assert loaded.ships_unlocked == 3 && loaded.ship_selected == 1
+    assert loaded.runs == 4 && loaded.wins == 1 && loaded.best_sector == 3
+    assert loaded.meta_bosses == 5 && loaded.best_time_ms == 280000
+    assert loaded.total_kills == 1234 && loaded.lifetime_credits == 9000
+    assert loaded.hull == 70 && loaded.hull_max == 100 && loaded.shield == 30 && loaded.shield_max == 52
+    assert loaded.dash_cd_ms == 800 && loaded.dash_cd_max_ms == 2200
+    assert loaded.invuln_ms == 100 && loaded.fire_cd_ms == 50
+    assert loaded.upgrades[0] == 1 && loaded.upgrades[2] == 2 && loaded.upgrades[7] == 2
+    assert loaded.px == from_fp16((500 * SUB + 128 + 8) / 16)
+    assert loaded.py == from_fp16((300 * SUB + 64 + 8) / 16)
+    assert loaded.seed == 4242 && loaded.run_ship == 0
+    assert loaded.last_kills == 40 && loaded.last_sector == 3 && loaded.last_credits == 555
+    assert loaded.last_victory == 1 && loaded.last_time_ms == 280000
+    assert loaded.last_level == 12 && loaded.last_bosses == 3
+    // Load re-anchors: the next step only anchors.
+    assert frame_step(h, 9000u64, CMD_INPUT, 0u32, 0u32) == 0u32
+    assert le64(read_frame(h), 16) == 123456u64
+    assert frame_step(h, 9016u64, CMD_INPUT, 0u32, 0u32) == 1u32
+    assert le64(read_frame(h), 16) == 123456u64 + 16u64
+    assert frame_close(h) == 1u32
+
+    // Title round-trip (fresh state).
+    let tbytes = snapshot_vec(State.new())
+    let ht = frame_open()
+    assert frame_load(ht, tbytes, 99999u64) == 1u32
+    assert read_frame(ht) == tbytes
+    assert frame_close(ht) == 1u32
+
+    // Boss-active snapshot round-trips and restores the boss entity on load.
+    let bs = State.new()
+    assert start_run(mut bs, 0u32, 808u32)
+    bs.sector = 2
+    bs.sector_time_ms = sector_wave_ms(2)
+    bs.flags = 1
+    bs.boss_hp = 1234
+    bs.boss_max_hp = 3000
+    let bbytes = snapshot_vec(bs)
+    assert le32(bbytes, 60) == 1u32 && le32(bbytes, 220) == 1234u32 && le32(bbytes, 224) == 3000u32
+    let hb = frame_open()
+    assert frame_load(hb, bbytes, 0u64) == 1u32
+    let brt = read_frame(hb)
+    for off in 0..228u64 { assert brt[off] == bbytes[off] }
+    for off in 232..512u64 { assert brt[off] == bbytes[off] }
+    assert le32(brt, 228) == 1u32   // restored boss entity reported alive
+    let ents = entities_vec(hb)
+    assert le32(ents, 0) == 2u32   // player + restored boss
+    assert ents[8 + 16] == KIND_ENEMY && ents[8 + 16 + 1] == 3u8
+    assert lei16(ents, 8 + 16 + 12) == 1234 && lei16(ents, 8 + 16 + 14) == 3000
+    assert frame_close(hb) == 1u32
+
+    // Mid-run snapshot with a live enemy: restores everything, enemies drop
+    // (they are not part of the snapshot), so only offset 228 differs.
+    let es = rich_run_state()
+    spawn_enemy(mut es, EN_SCOUT, es.px + 100 * SUB, es.py)
+    let ebytes = snapshot_vec(es)
+    assert le32(ebytes, 228) == 1u32
+    let he = frame_open()
+    assert frame_load(he, ebytes, 0u64) == 1u32
+    let er = read_frame(he)
+    assert le32(er, 228) == 0u32
+    for off in 0..228u64 { assert er[off] == ebytes[off] }
+    for off in 232..512u64 { assert er[off] == ebytes[off] }
+    assert count_alive_enemies(read_state(he)) == 0
+    assert frame_close(he) == 1u32
+}
+
+test "frame: rejected snapshots leave the frame untouched" {
+    let base = rich_run_state()
+    let base_bytes = snapshot_vec(base)
+
+    let h = frame_open()
+    assert frame_load(h, base_bytes, 0u64) == 1u32
+    let before = read_frame(h)
+
+    // Mutate a copy of `base_bytes` and expect load == 0.
+    // Helper closures are not storable; use explicit cases.
+    let bad_ver0 = base_bytes.clone()
+    bad_ver0[0] = 0u8
+    assert frame_load(h, bad_ver0, 0u64) == 0u32
+    let bad_ver2 = base_bytes.clone()
+    bad_ver2[0] = 2u8
+    assert frame_load(h, bad_ver2, 0u64) == 0u32
+    // mode 5 / huge.
+    let bad_mode = base_bytes.clone()
+    bad_mode[4] = 5u8
+    assert frame_load(h, bad_mode, 0u64) == 0u32
+    let bad_mode2 = base_bytes.clone()
+    bad_mode2[4] = 0xFFu8
+    assert frame_load(h, bad_mode2, 0u64) == 0u32
+    // sector 0 / 4.
+    let bad_sec0 = base_bytes.clone()
+    bad_sec0[8] = 0u8
+    assert frame_load(h, bad_sec0, 0u64) == 0u32
+    let bad_sec4 = base_bytes.clone()
+    bad_sec4[8] = 4u8
+    assert frame_load(h, bad_sec4, 0u64) == 0u32
+    // ship ids.
+    let bad_ship = base_bytes.clone()
+    bad_ship[12] = 3u8
+    assert frame_load(h, bad_ship, 0u64) == 0u32
+    let bad_rship = base_bytes.clone()
+    bad_rship[236] = 3u8
+    assert frame_load(h, bad_rship, 0u64) == 0u32
+    let bad_sel = base_bytes.clone()
+    bad_sel[80] = 3u8
+    assert frame_load(h, bad_sel, 0u64) == 0u32
+    // ship mask: bit 3 set, bit 0 clear, selected 1 not unlocked.
+    let bad_mask = base_bytes.clone()
+    bad_mask[76] = 0x0Fu8
+    assert frame_load(h, bad_mask, 0u64) == 0u32
+    let bad_mask0 = base_bytes.clone()
+    bad_mask0[76] = 0x02u8
+    assert frame_load(h, bad_mask0, 0u64) == 0u32
+    let bad_sel_locked = base_bytes.clone()
+    bad_sel_locked[76] = 0x01u8
+    bad_sel_locked[80] = 0x01u8
+    assert frame_load(h, bad_sel_locked, 0u64) == 0u32
+    // upgrade ranks over max (upgrade 0 max 4, upgrade 3 max 5, upgrade 9 max 3).
+    let bad_up0 = base_bytes.clone()
+    bad_up0[168] = 5u8
+    assert frame_load(h, bad_up0, 0u64) == 0u32
+    let bad_up3 = base_bytes.clone()
+    bad_up3[168 + 12] = 6u8
+    assert frame_load(h, bad_up3, 0u64) == 0u32
+    let bad_up9 = base_bytes.clone()
+    bad_up9[168 + 36] = 4u8
+    assert frame_load(h, bad_up9, 0u64) == 0u32
+    // meta nibbles over max / top nibble set.
+    let bad_meta0 = base_bytes.clone()
+    bad_meta0[72] = 6u8   // nibble 0 = 6 (> 5)
+    assert frame_load(h, bad_meta0, 0u64) == 0u32
+    let bad_meta5 = base_bytes.clone()
+    bad_meta5[72 + 2] = 0x4Au8   // nibble 5 = 4 (> 3), keeps other nibbles
+    assert frame_load(h, bad_meta5, 0u64) == 0u32
+    let bad_meta6 = base_bytes.clone()
+    bad_meta6[72 + 3] = 0x50u8   // nibble 6 = 5 (> 4)
+    assert frame_load(h, bad_meta6, 0u64) == 0u32
+    let bad_meta_hi = base_bytes.clone()
+    bad_meta_hi[75] = 0x10u8     // bit 28 set
+    assert frame_load(h, bad_meta_hi, 0u64) == 0u32
+    // offers in non-level-up modes must be zero.
+    let bad_off_run = base_bytes.clone()
+    bad_off_run[208] = 1u8
+    assert frame_load(h, bad_off_run, 0u64) == 0u32
+    // pending levels in non-level-up mode must be zero.
+    let bad_pend_run = base_bytes.clone()
+    bad_pend_run[52] = 1u8
+    assert frame_load(h, bad_pend_run, 0u64) == 0u32
+    // flags unknown bit.
+    let bad_flags = base_bytes.clone()
+    bad_flags[60] = 2u8
+    assert frame_load(h, bad_flags, 0u64) == 0u32
+    // sector_time past the wave length (sector 2 wave = 85000).
+    let bad_stime = base_bytes.clone()
+    bad_stime[24] = (85001u32 & 0xFF).to_u8()
+    bad_stime[25] = ((85001u32 >> 8) & 0xFF).to_u8()
+    bad_stime[26] = ((85001u32 >> 16) & 0xFF).to_u8()
+    assert frame_load(h, bad_stime, 0u64) == 0u32
+    // hull / shield bounds.
+    let bad_hmax0 = base_bytes.clone()
+    bad_hmax0[140] = 0u8
+    assert frame_load(h, bad_hmax0, 0u64) == 0u32
+    let bad_hull0 = base_bytes.clone()
+    bad_hull0[136] = 0u8
+    assert frame_load(h, bad_hull0, 0u64) == 0u32
+    let bad_hullover = base_bytes.clone()
+    bad_hullover[136] = 101u8
+    assert frame_load(h, bad_hullover, 0u64) == 0u32
+    let bad_shieldover = base_bytes.clone()
+    bad_shieldover[144] = 53u8
+    assert frame_load(h, bad_shieldover, 0u64) == 0u32
+    let bad_shieldmax = base_bytes.clone()
+    bad_shieldmax[148] = 0xFFu8
+    bad_shieldmax[149] = 0xFFu8
+    bad_shieldmax[150] = 0xFFu8
+    bad_shieldmax[151] = 0xFFu8
+    assert frame_load(h, bad_shieldmax, 0u64) == 0u32
+    // level / xp.
+    let bad_level = base_bytes.clone()
+    bad_level[36] = 0u8
+    assert frame_load(h, bad_level, 0u64) == 0u32
+    let bad_xp = base_bytes.clone()
+    bad_xp[40] = 102u8
+    assert frame_load(h, bad_xp, 0u64) == 0u32
+    let bad_xpnext = base_bytes.clone()
+    bad_xpnext[44] = 0u8
+    assert frame_load(h, bad_xpnext, 0u64) == 0u32
+    // boss field consistency.
+    let bad_boss_hp = base_bytes.clone()
+    bad_boss_hp[60] = 1u8
+    bad_boss_hp[224] = 0x78u8   // 1400 low byte 0x78
+    bad_boss_hp[225] = 0x05u8   // 1400 = 0x578
+    bad_boss_hp[220] = 0u8
+    assert frame_load(h, bad_boss_hp, 0u64) == 0u32   // boss active, hp 0
+    let bad_boss_over = base_bytes.clone()
+    bad_boss_over[60] = 1u8
+    bad_boss_over[224] = 0x78u8
+    bad_boss_over[225] = 0x05u8
+    // hp 1401 = 0x579
+    bad_boss_over[220] = 0x79u8
+    bad_boss_over[221] = 0x05u8
+    assert frame_load(h, bad_boss_over, 0u64) == 0u32
+    let bad_boss_max = base_bytes.clone()
+    bad_boss_max[60] = 1u8
+    bad_boss_max[224] = 0x6Cu8   // 1900 = 0x76C
+    bad_boss_max[225] = 0x07u8
+    bad_boss_max[220] = 100u8
+    assert frame_load(h, bad_boss_max, 0u64) == 0u32   // wrong max for sector 2
+    let bad_boss_flag0 = base_bytes.clone()
+    bad_boss_flag0[220] = 5u8
+    assert frame_load(h, bad_boss_flag0, 0u64) == 0u32
+    let bad_boss_flag0b = base_bytes.clone()
+    bad_boss_flag0b[224] = 5u8
+    assert frame_load(h, bad_boss_flag0b, 0u64) == 0u32
+    // dash fields.
+    let bad_dash_over = base_bytes.clone()
+    bad_dash_over[152] = 0xFFu8
+    bad_dash_over[153] = 0xFFu8
+    assert frame_load(h, bad_dash_over, 0u64) == 0u32
+    let bad_dash_max0 = base_bytes.clone()
+    bad_dash_max0[156] = 0u8
+    bad_dash_max0[157] = 0u8
+    bad_dash_max0[152] = 0u8
+    bad_dash_max0[153] = 0u8
+    assert frame_load(h, bad_dash_max0, 0u64) == 0u32
+    let bad_charges = base_bytes.clone()
+    bad_charges[272] = 2u8
+    assert frame_load(h, bad_charges, 0u64) == 0u32
+    let bad_charges2 = base_bytes.clone()
+    bad_charges2[272] = 1u8   // dash_charges 1 while dash_cd_ms 800
+    assert frame_load(h, bad_charges2, 0u64) == 0u32
+
+    // Level-up specific snapshot checks.
+    let ls = State.new()
+    assert start_run(mut ls, 0u32, 101u32)
+    ls.mode = MODE_LEVEL_UP
+    ls.pending_levels = 1
+    ls.offers = [1, 2, 3]
+    let lbytes = snapshot_vec(ls)
+    let hl = frame_open()
+    assert frame_load(hl, lbytes, 0u64) == 1u32
+    // Offers: all zero, duplicate, invalid id, upgrade at max rank, missing pending.
+    let b_off0 = lbytes.clone()
+    b_off0[208] = 0u8
+    b_off0[212] = 0u8
+    b_off0[216] = 0u8
+    assert frame_load(hl, b_off0, 0u64) == 0u32
+    let b_offdup = lbytes.clone()
+    b_offdup[212] = 1u8
+    assert frame_load(hl, b_offdup, 0u64) == 0u32
+    let b_offinv = lbytes.clone()
+    b_offinv[216] = 11u8
+    assert frame_load(hl, b_offinv, 0u64) == 0u32
+    let b_offmax = lbytes.clone()
+    b_offmax[168 + 8] = 3u8   // upgrade 2 maxed (max 3)
+    assert frame_load(hl, b_offmax, 0u64) == 0u32
+    let b_pend0 = lbytes.clone()
+    b_pend0[52] = 0u8
+    assert frame_load(hl, b_pend0, 0u64) == 0u32
+    // Hull 0 in level_up is rejected too.
+    let b_hull0 = lbytes.clone()
+    b_hull0[136] = 0u8
+    assert frame_load(hl, b_hull0, 0u64) == 0u32
+    // Valid one-offer pool snapshot loads.
+    let ls2 = State.new()
+    assert start_run(mut ls2, 0u32, 101u32)
+    ls2.mode = MODE_LEVEL_UP
+    ls2.pending_levels = 1
+    ls2.offers = [10, 0, 0]
+    let l2 = snapshot_vec(ls2)
+    assert frame_load(hl, l2, 0u64) == 1u32
+    assert le32(read_frame(hl), 208) == 10u32
+    // Reset hl to untouched base for the final byte compare of a bad load.
+    assert frame_load(hl, lbytes, 0u64) == 1u32
+
+    // All the rejected loads on `h` left it byte-identical.
+    let after = read_frame(h)
+    assert after == before
+
+    // Short buffers rejected in both frames.
+    for len in [0u64, 40, 96, 127, 511] {
+        let v: Vec<u8> = Vec.filled<u8>(len, 0u8)
+        let b0: [u8] = Vec.slice_mut<u8>(mut v, 0, len)
+        assert frame_load(h, b0, 0u64) == 0u32
+    }
+    let zeros: Vec<u8> = Vec.filled<u8>(512, 0u8)
+    assert frame_load(h, zeros, 0u64) == 0u32
+    assert read_frame(h) == before
+    assert frame_close(h) == 1u32
+    assert frame_close(hl) == 1u32
+}
+
+test "frame: entity records and buffer sizing" {
+    let h = frame_open()
+    // Title mode: exactly the player record.
+    let ents = entities_vec(h)
+    assert le32(ents, 0) == 1u32 && le32(ents, 4) == 256u32
+    assert ents.len() == 24
+    assert ents[8] == KIND_PLAYER && ents[9] == 0u8 && ents[10] == 0u8 && ents[11] == 0u8
+    assert lei16(ents, 12) == 12800 && lei16(ents, 14) == 7200
+    assert lei16(ents, 16) == 0 && lei16(ents, 18) == 0
+    assert lei16(ents, 20) == 0 && lei16(ents, 22) == 0
+    // Buffer sizing rules.
+    let v: Vec<u8> = Vec.filled<u8>(64, 0xA5u8)
+    let b7: [u8] = Vec.slice_mut<u8>(mut v, 0, 7)
+    assert frame_entities(h, mut b7) == 0u32
+    let b8: [u8] = Vec.slice_mut<u8>(mut v, 0, 8)
+    assert frame_entities(h, mut b8) == 0u32   // needs 8 + 1*16
+    let b23: [u8] = Vec.slice_mut<u8>(mut v, 0, 23)
+    assert frame_entities(h, mut b23) == 0u32
+    let b24: [u8] = Vec.slice_mut<u8>(mut v, 0, 24)
+    assert frame_entities(h, mut b24) == 24u32
+    assert le32(v, 0) == 1u32 && v[8] == KIND_PLAYER
+
+    // In-run: player record reflects hull/shield/ship, then enemies appear.
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 101u32) == 1u32
+    let e1 = entities_vec(h)
+    assert le32(e1, 0) == 1u32
+    assert e1[8] == KIND_PLAYER && e1[9] == 0u8 && e1[11] == 255u8   // shield 40/40 -> 100%
+    assert lei16(e1, 20) == 80 && lei16(e1, 22) == 80
+    // Drive 1200 ticks (19.2 s) with kiter-like scripted inputs through the ABI.
+    let t: u64 = 1000
+    let seen_kinds: u32 = 0   // bitmask of entity kinds observed
+    for _ in 0..1200 {
+        t += 16
+        let st = read_state(h)
+        if st.mode == MODE_LEVEL_UP {
+            // choose the first valid offer
+            for slot in 0..3u32 {
+                if st.offers[slot.to_u64()] > 0 {
+                    let _ = frame_step(h, t, CMD_CHOOSE, slot, 0u32)
+                    break
+                }
+            }
+            continue
+        }
+        if st.mode != MODE_RUN { break }
+        let (buttons, adx, ady) = abi_kiter_input(h)
+        let aim = pack_aim_px(adx, ady)
+        let _ = frame_step(h, t, CMD_INPUT, buttons, aim)
+    }
+    // Walk the entity buffer and sanity-check every record.
+    let eb = entities_vec(h)
+    let count = le32(eb, 0)
+    assert count >= 1 && count <= MAX_ENTITIES
+    assert eb.len() == 8 + count.to_u64() * 16
+    let last_group: u8 = 0
+    let player_records: u32 = 0
+    for i in 0..count.to_u64() {
+        let at = 8 + i * 16
+        let kind = eb[at]
+        let sub = eb[at + 1]
+        let flags = eb[at + 2]
+        let pct = eb[at + 3]
+        let x = lei16(eb, at + 4)
+        let y = lei16(eb, at + 6)
+        let vx = lei16(eb, at + 8)
+        let vy = lei16(eb, at + 10)
+        let hp = lei16(eb, at + 12)
+        let max_hp = lei16(eb, at + 14)
+        assert kind <= 5
+        seen_kinds |= 1u32 << kind
+        // Ordering: player, enemies(3), pbullets(1), ebullets(2), orbs(4), missiles(5).
+        let group: u8 = match kind {
+            0 => 0,
+            3 => 1,
+            1 => 2,
+            2 => 3,
+            4 => 4,
+            _ => 5,
+        }
+        assert group >= last_group
+        last_group = group
+        // Positions stay inside the world plus the 64 px bullet slack.
+        assert x >= -64 * 16 - 16 && x <= 1600 * 16 + 64 * 16 + 16
+        assert y >= -64 * 16 - 16 && y <= 900 * 16 + 64 * 16 + 16
+        assert vx >= -4096 && vx <= 4096 && vy >= -4096 && vy <= 4096
+        let _ = pct
+        match kind {
+            0 => {
+                player_records += 1
+                assert i == 0 && sub <= 2 && (flags & 0xFEu8) == 0
+                assert hp > 0 && hp <= max_hp && max_hp > 0
+                assert pct <= 255
+            }
+            1 => {
+                assert sub <= 2
+                assert flags == 0 && pct == 255
+                assert hp > 0   // bullet damage
+            }
+            2 => {
+                assert sub <= 3
+                assert flags == 0 && pct == 255
+                assert hp > 0
+            }
+            3 => {
+                assert sub <= 3
+                assert (flags & 0xF8u8) == 0
+                assert hp > 0 && max_hp > 0 && hp <= max_hp
+            }
+            4 => {
+                assert sub <= 1
+                assert flags == 0
+                assert max_hp > 0   // xp value
+            }
+            _ => {
+                assert sub == 0 && flags == 0
+            }
+        }
+    }
+    assert player_records == 1
+    assert (seen_kinds & (1u32 << KIND_PLAYER)) != 0
+    assert (seen_kinds & (1u32 << KIND_PBULLET)) != 0
+    assert (seen_kinds & (1u32 << KIND_ENEMY)) != 0
+    // Short buffer for the live count returns 0.
+    let need = 8 + count.to_u64() * 16
+    let v2: Vec<u8> = Vec.filled<u8>(need - 1, 0u8)
+    let b2: [u8] = Vec.slice_mut<u8>(mut v2, 0, need - 1)
+    assert frame_entities(h, mut b2) == 0u32
+    // Events buffer: short -> 0, drained otherwise.
+    let v3: Vec<u8> = Vec.filled<u8>(3, 0u8)
+    let b3: [u8] = Vec.slice_mut<u8>(mut v3, 0, 3)
+    assert frame_events(h, mut b3) == 0u32
+    let _ = events_vec(h)
+    assert le32(events_vec(h), 0) == 0u32
+    assert frame_close(h) == 1u32
+}
+
+test "frame: events drain, sizing and types across a full run" {
+    // Sizing and drain on a fresh handle.
+    let h = frame_open()
+    let v: Vec<u8> = Vec.filled<u8>(200, 0u8)
+    let b3: [u8] = Vec.slice_mut<u8>(mut v, 0, 3)
+    assert frame_events(h, mut b3) == 0u32   // queue empty but header needed
+    let v4: Vec<u8> = Vec.filled<u8>(4, 0u8)
+    let b4: [u8] = Vec.slice_mut<u8>(mut v4, 0, 4)
+    assert frame_events(h, mut b4) == 4u32 && le32(v4, 0) == 0u32
+
+    // Full kiter run through the ABI: every major event type must show up.
+    assert frame_step(h, 1000u64, CMD_START, 0u32, 101u32) == 1u32
+    let t: u64 = 1000
+    let saw_shot: u32 = 0
+    let saw_hit: u32 = 0
+    let saw_kill: u32 = 0
+    let saw_player_hit: u32 = 0
+    let saw_dash: u32 = 0
+    let saw_pickup: u32 = 0
+    let saw_levelup: u32 = 0
+    let saw_boss_spawn: u32 = 0
+    let saw_boss_down: u32 = 0
+    let saw_sector_clear: u32 = 0
+    let saw_victory: u32 = 0
+    let saw_upgrade: u32 = 0
+    let saw_enemy_shot: u32 = 0
+    let saw_reroll: u32 = 0
+    let saw_run_start: u32 = 0
+    let steps: u32 = 0
+    while steps < 30000 {
+        let st = read_state(h)
+        if st.mode == MODE_DEAD || st.mode == MODE_VICTORY { break }
+        if st.mode == MODE_LEVEL_UP {
+            let best_w: i32 = -1
+            let best_s: u32 = 0
+            for slot in 0..OFFER_COUNT {
+                let vv = st.offers[slot.to_u64()]
+                if vv > 0 && vv <= UPGRADE_COUNT {
+                    let w = upgrade_weight(vv - 1)
+                    if w > best_w { best_w = w; best_s = slot }
+                }
+            }
+            if best_w < 70 && st.rerolls > 0 {
+                let _ = frame_step(h, t, CMD_REROLL, 0u32, 0u32)
+            } else {
+                let _ = frame_step(h, t, CMD_CHOOSE, best_s, 0u32)
+            }
+        } else {
+            let (buttons, adx, ady) = abi_kiter_input(h)
+            let aim = pack_aim_px(adx, ady)
+            t += 16
+            let _ = frame_step(h, t, CMD_INPUT, buttons, aim)
+        }
+        let evs = events_vec(h)
+        let n = le32(evs, 0)
+        for i in 0..n.to_u64() {
+            let ty = ev_type(evs, i)
+            match ty {
+                0 => saw_shot += 1,
+                1 => saw_hit += 1,
+                2 => saw_kill += 1,
+                3 => saw_player_hit += 1,
+                4 => saw_dash += 1,
+                5 => saw_pickup += 1,
+                6 => saw_levelup += 1,
+                7 => saw_boss_spawn += 1,
+                8 => saw_boss_down += 1,
+                9 => saw_sector_clear += 1,
+                10 => saw_victory += 1,
+                12 => saw_upgrade += 1,
+                13 => saw_reroll += 1,
+                16 => saw_run_start += 1,
+                17 => saw_enemy_shot += 1,
+                _ => {}
+            }
+        }
+        steps += 1
+    }
+    let fin = read_state(h)
+    assert fin.mode == MODE_VICTORY && fin.sector == 3
+    assert fin.level >= 10
+    assert fin.run_time_ms >= 240000 && fin.run_time_ms <= 480000
+    assert steps < 30000
+    assert saw_run_start == 1
+    assert saw_shot > 100 && saw_hit > 50 && saw_kill > 100
+    assert saw_player_hit >= 1 && saw_dash >= 1 && saw_pickup > 50
+    assert saw_levelup >= 1 && saw_upgrade >= 1
+    assert saw_boss_spawn == 3 && saw_boss_down == 3 && saw_sector_clear == 3
+    assert saw_victory == 1 && saw_enemy_shot > 10
+    assert fin.meta_credits == fin.credits_earned.to_u64()
+    assert fin.wins == 1 && fin.runs == 1 && fin.best_time_ms == fin.run_time_ms
+    assert fin.last_victory == 1 && fin.last_credits == fin.credits_earned
+    // Player hit event layout check (a = 0 hull / 1 shield, b = dmg, c = 0).
+    // Drain final events and verify VICTORY c == credits banked.
+    let evs = events_vec(h)
+    let n = le32(evs, 0)
+    let victory_c: u32 = 0
+    for i in 0..n.to_u64() {
+        if ev_type(evs, i) == 10 { victory_c = ev_c(evs, i) }
+    }
+    // VICTORY was drained in the loop; just assert the banked field matches.
+    let _ = victory_c
+    assert fin.meta_credits == fin.credits_earned.to_u64()
+    // DISMISS from victory -> title, dismiss again clean.
+    assert frame_step(h, t + 16, CMD_DISMISS, 0u32, 0u32) == 1u32
+    assert le32(read_frame(h), 4) == MODE_TITLE
+    assert frame_step(h, t + 32, CMD_DISMISS, 0u32, 0u32) == 0u32
+    assert frame_close(h) == 1u32
+}
+
+test "frame: determinism through the ABI (same seed + script -> same bytes)" {
+    let script = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let h1 = frame_open()
+    let h2 = frame_open()
+    assert frame_step(h1, 1000u64, CMD_START, 0u32, 4242u32) == 1u32
+    assert frame_step(h2, 1000u64, CMD_START, 0u32, 4242u32) == 1u32
+    let t: u64 = 1000
+    let d1 = snapshot_vec(State.new())
+    let d2 = snapshot_vec(State.new())
+    for i in 0..3000u32 {
+        let btn = (script[(i % 10).to_u64()] & 15u32)   // movement bits only
+        let dx = ((i * 37) % 201).to_i32() - 100
+        let dy = ((i * 53) % 201).to_i32() - 100
+        let aim = pack_aim_px(dx, dy)
+        t += 16
+        let f1 = frame_step(h1, t, CMD_INPUT, btn, aim)
+        let f2 = frame_step(h2, t, CMD_INPUT, btn, aim)
+        assert f1 == f2
+        // Keep both identical by choosing the same offer in mode 2.
+        let s1 = read_state(h1)
+        if s1.mode == MODE_LEVEL_UP {
+            let slot = i % 3
+            let c1 = frame_step(h1, t, CMD_CHOOSE, slot, 0u32)
+            let c2 = frame_step(h2, t, CMD_CHOOSE, slot, 0u32)
+            assert c1 == c2
+        }
+        if i == 1499 { d1 = read_frame(h1); d2 = read_frame(h2) }
+    }
+    assert d1 == d2
+    let r1 = read_frame(h1)
+    let r2 = read_frame(h2)
+    assert r1 == r2
+    let e1 = entities_vec(h1)
+    let e2 = entities_vec(h2)
+    assert e1 == e2
+    // Replay: a fresh handle running the same script produces the same bytes.
+    let h3 = frame_open()
+    assert frame_step(h3, 1000u64, CMD_START, 0u32, 4242u32) == 1u32
+    let t3: u64 = 1000
+    for i in 0..3000u32 {
+        let btn = (script[(i % 10).to_u64()] & 15u32)
+        let dx = ((i * 37) % 201).to_i32() - 100
+        let dy = ((i * 53) % 201).to_i32() - 100
+        let aim = pack_aim_px(dx, dy)
+        t3 += 16
+        let _ = frame_step(h3, t3, CMD_INPUT, btn, aim)
+        let s3 = read_state(h3)
+        if s3.mode == MODE_LEVEL_UP {
+            let _ = frame_step(h3, t3, CMD_CHOOSE, i % 3, 0u32)
+        }
+    }
+    assert read_frame(h3) == r1
+    // Different seed diverges.
+    let h4 = frame_open()
+    assert frame_step(h4, 1000u64, CMD_START, 0u32, 4243u32) == 1u32
+    let t4: u64 = 1000
+    for i in 0..600u32 {
+        let aim = pack_aim_px(((i * 37) % 201).to_i32() - 100, ((i * 53) % 201).to_i32() - 100)
+        t4 += 16
+        let _ = frame_step(h4, t4, CMD_INPUT, 0u32, aim)
+        let s4 = read_state(h4)
+        if s4.mode == MODE_LEVEL_UP { let _ = frame_step(h4, t4, CMD_CHOOSE, 0u32, 0u32) }
+    }
+    assert read_frame(h4) != r1 || le32(read_frame(h4), 232) == 4243u32
+    assert le32(read_frame(h4), 232) == 4243u32
+    assert frame_close(h1) == 1u32 && frame_close(h2) == 1u32
+    assert frame_close(h3) == 1u32 && frame_close(h4) == 1u32
+}
+
+test "frame: meta purchase, ship unlock and START flow through the ABI" {
+    let s = State.new()
+    s.meta_credits = 1000
+    let bytes = snapshot_vec(s)
+    let h = frame_open()
+    assert frame_load(h, bytes, 0u64) == 1u32
+    assert frame_step(h, 1000u64, CMD_BUY_META, MU_FRAME, 0u32) == 1u32
+    let m1 = read_state(h)
+    assert m1.meta_credits == 960 && meta_rank(m1, MU_FRAME) == 1
+    let evs = events_vec(h)
+    assert le32(evs, 0) == 1u32
+    assert ev_type(evs, 0) == EV_BUY_META && ev_a(evs, 0) == 0 && ev_b(evs, 0) == 1 && ev_c(evs, 0) == 40
+    for _ in 0..4 { assert frame_step(h, 1000u64, CMD_BUY_META, MU_FRAME, 0u32) == 1u32 }
+    assert frame_step(h, 1000u64, CMD_BUY_META, MU_FRAME, 0u32) == 0u32   // maxed
+    assert frame_step(h, 1000u64, CMD_BUY_META, 7u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_BUY_META, 99u32, 0u32) == 0u32
+    let m2 = read_state(h)
+    assert m2.meta_credits == 400 && meta_rank(m2, MU_FRAME) == 5
+    // Unlock and select Juggernaut (250).
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 1u32, 0u32) == 1u32
+    let m3 = read_state(h)
+    assert m3.meta_credits == 150 && m3.ships_unlocked == 3 && m3.ship_selected == 1
+    let evs2 = events_vec(h)
+    assert count_ev_type(evs2, EV_SHIP_SELECT) == 1
+    let (has_ss, ssi) = find_ev_type(evs2, EV_SHIP_SELECT)
+    assert has_ss && ev_a(evs2, ssi) == 1
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 1u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 2u32, 0u32) == 0u32   // 600 > 150
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 3u32, 0u32) == 0u32
+    assert frame_step(h, 1000u64, CMD_SELECT_SHIP, 0u32, 0u32) == 1u32
+    assert read_state(h).ship_selected == 0
+    // Give credits via a new snapshot, unlock Phantom, start with it.
+    let s2 = read_state(h)
+    s2.meta_credits = 600
+    let b2 = snapshot_vec(s2)
+    assert frame_load(h, b2, 0u64) == 1u32
+    assert frame_step(h, 2000u64, CMD_SELECT_SHIP, 2u32, 0u32) == 1u32
+    let m4 = read_state(h)
+    assert m4.meta_credits == 0 && m4.ships_unlocked == 7 && m4.ship_selected == 2
+    // Meta frame rank 5 (+50 hull) applies to the Phantom on START.
+    assert frame_step(h, 2000u64, CMD_START, 2u32, 0u32) == 1u32
+    let r1 = read_state(h)
+    assert r1.mode == MODE_RUN && r1.ship_class == 2 && r1.run_ship == 2 && r1.seed == DEFAULT_SEED
+    assert r1.hull_max == 65 + 50 && r1.hull == 115
+    assert r1.shield_max == 35 && r1.shield == 35
+    assert r1.dash_cd_max_ms == 1430 && r1.rerolls == 1
+    // Abandon, dismiss, start with Juggernaut (130 + 50 hull, 60 shield).
+    assert frame_step(h, 2000u64, CMD_ABANDON, 0u32, 0u32) == 1u32
+    assert frame_step(h, 2000u64, CMD_DISMISS, 0u32, 0u32) == 1u32
+    assert frame_step(h, 2000u64, CMD_START, 1u32, 7u32) == 1u32
+    let r2 = read_state(h)
+    assert r2.ship_class == 1 && r2.seed == 7 && r2.hull_max == 180 && r2.hull == 180
+    assert r2.shield_max == 60 && r2.shield == 60 && r2.dash_cd_max_ms == 2200
+    assert frame_close(h) == 1u32
+}

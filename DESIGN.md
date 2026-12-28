@@ -1,0 +1,288 @@
+# VoidLance — design, tuned numbers and verified battery
+
+2D top-down twin-stick survivor roguelite. Deterministic integer core in Blood
+0.0.23 compiled to a freestanding `wasm32-unknown-unknown` cdylib
+(`web/voidlance.wasm`); a static canvas page drives it. No floats anywhere in
+the simulation; no host imports (`imports: []`).
+
+Read `CONTRACT.md` for the frozen ABI/byte layouts, `web/README.md` for the
+byte maps and adapter seam, `AGENTS.md` for project notes.
+
+## Units, clock, determinism
+
+- Fixed tick **16 ms**. `CMD_INPUT` advances the clock: `acc += now - last`,
+  run up to **4 ticks** (catch-up cap), keep sub-tick remainder (`acc %= 16`
+  when the cap is hit), drop overflow. Non-INPUT commands set
+  `last_ms = max(last_ms, now)`, clear `acc` and apply without ticking.
+- First step after `open`/`load` only anchors `last_ms = now`.
+- Positions are i32 **1/256 px sub-units** internally; the snapshot, entity and
+  event records convert to **1/16 px** by round-to-nearest. Velocities are
+  sub-units per tick: `dir_q10 * speed_px_s / 250` (Q10 direction: 1024 = 1.0).
+- PRNG: splitmix64 (`@overflow(wrap)`), state seeded from the run seed
+  (`seed_rng`); all draws go through `rng_u32`/`rng_range`. No other entropy.
+- All integer math is checked by Blood; products are computed in i64 and kept
+  well inside range (max squared distance ~ (409600)^2 << i64.MAX).
+
+## Modes and commands
+
+Modes: 0 title, 1 run, 2 level_up (paused), 3 dead, 4 victory.
+
+| cmd | name | args | behaviour |
+|---|---|---|---|
+| 0 | INPUT | a=buttons (bit0 up, 1 down, 2 left, 3 right, 4 dash edge), b=packed i16 aim (low dx, high dy) | advances clock, latches input+aim; dash edge consumed on the first tick of the call |
+| 1 | CHOOSE | a = slot 0..2 | mode 2 only; applies offer, resumes run when pending hits 0 |
+| 2 | REROLL | — | mode 2 && rerolls > 0; re-rolls avoiding the current set when ≥3 others exist |
+| 3 | START | a = ship (must be unlocked), b = seed u32 (0 → `0x564F4944`) | modes 0/3/4 → new run |
+| 4 | BUY_META | a = meta id 0..6 | spends credits if rank < max and affordable |
+| 5 | SELECT_SHIP | a = ship 0..2 | selects unlocked ship; if locked and credits ≥ unlock cost, buys it first |
+| 6 | ABANDON | — | modes 1/2 → bank run, mode 3 (emits DEATH with banked credits) |
+| 7 | DISMISS | — | modes 3/4 → mode 0 |
+| 8+ | — | — | no-op |
+
+`game_step` returns bit0 = 1 iff the snapshot-facing state changed. Tick work in
+mode 1 always changes `run_time_ms`. Aim changes alone are not dirty.
+
+SELECT_SHIP is also the unlock path: the contract has no separate UNLOCK
+command and the ship table carries `unlock_cost` (0/250/600).
+
+## World and player
+
+- World 1600×900 px (camera is page-side); player radius 11 px, starts at centre.
+- Base move speed **215 px/s** × ship speed% × (100 + 4×Afterburner meta) ×
+  (100 + 10×Thruster)%.
+- Auto-fire at the last Q10 aim (default right), always while in run.
+  Fire interval = `floor(200 × ship fire% / 100 × 0.88^Rapid Fire)` with a
+  90 ms floor. Damage, shield and hull are integers (floor, min 1).
+- Dash: 140 ms at 300% speed along movement input (aim if none), 260 ms
+  i-frames, cooldown `2200 ms` (Phantom 1430 = 65%) × `0.88^Thruster`.
+  `dash_charges` = 1 when `dash_cd_ms == 0` else 0.
+- Shield: regenerates after **2400 ms** without damage at `2 + 2×Shield
+  Capacitor` points per second (accumulated in 1000 ms steps). Any damage resets
+  the delay. Shield absorbs first; overflow hits hull. After any hit the player
+  gets 650 ms of i-frames. Hull ≤ 0 → dead (banks run).
+
+### Ships
+
+| id | ship | unlock | hull | shield | speed% | dmg% | fire% | dash cd |
+|---|---|---|---|---|---|---|---|---|
+| 0 | Interceptor | free | 80 | 40 | 100 | 100 | 100 | 2200 ms |
+| 1 | Juggernaut | 250 | 130 | 60 | 86 | 120 | 100 | 2200 ms |
+| 2 | Phantom | 600 | 65 | 35 | 124 | 100 | 88 | 1430 ms |
+
+Meta hull/shield bonuses are applied at START: `+10×Reinforced Frame` hull,
+`+8×Shield Matrix` shield (full at start). Meta damage/speed/credits/xp
+modifiers apply live (reading current meta ranks), so a mid-run purchase also
+affects the current run.
+
+## Weapons and in-run upgrades (ids 0..9)
+
+Base pulse bolt: **10** damage, 560 px/s, 950 ms life, 4 px hit radius.
+Bolt damage = `10 × ship dmg% × (100 + 5×Overcharged Guns) × (100 + 12×Pierce) / 100³`
+(floor, min 1). Spread/rear bolts are 70% of that.
+
+| id | upgrade | max | effect (per rank) |
+|---|---|---|---|
+| 0 | Twin Cannon | 4 | +1 forward pulse lane; lanes are parallel, 10 px apart (half-step offsets, symmetric) |
+| 1 | Spread Shot | 4 | +1 side pellet alternating sides at 12°, 24°, 36°, 48°; 70% dmg, 500 px/s, 760 ms |
+| 2 | Piercing Lance | 3 | +1 pierce (hits pierce+1 enemies), +12% bolt damage |
+| 3 | Rapid Fire | 5 | fire interval ×0.88 (from base 200 ms × ship fire%; floor 90 ms) |
+| 4 | Missile Rack | 3 | +1 homing missile per 2400 ms; dmg 26 × ship/meta dmg; 300 px/s; 4000 ms; splash 36 px (+ enemy radius); 20%/tick steering; spawns ±10° |
+| 5 | Rear Turret | 2 | rank 1: one bolt straight back; rank 2: two bolts at ±12° around back; 70% dmg, 500 px/s |
+| 6 | Shield Capacitor | 5 | +12 shield max (and +12 current on pick), +2 shield/s regen |
+| 7 | Hull Plating | 5 | +20 hull max and heal 20 on pick |
+| 8 | Thruster | 4 | +10% move speed, dash cooldown ×0.88 |
+| 9 | Tractor Beam | 3 | +28% magnet radius (base 60 px), +10% xp gain |
+
+Max ranks: `[4,4,3,5,3,2,5,5,4,3]` (38 ranks total).
+
+Level-up: xp orbs magnet inside the magnet radius (260 px/s) and are picked up
+within 20 px. Pickup xp = `floor(orb.xp × xpGain%)`, `xpGain% = 100 + 10×Tractor
++ 8×Head Start`. `xp_next(level) = 12 + 8(l-1) + 2(l-1)²` (12, 22, 36, 50, 68,
+90, 116, 146, 180, 218, 260, 306, 356, 410, 468, ...). Each level adds one
+pending level-up; when the tick ends with pending > 0 the mode becomes 2 and
+3 distinct offers are rolled from upgrades below max rank (partial Fisher-Yates
+with the run PRNG; fewer than 3 available fills the remaining slots with 0).
+Rerolls start at `1 + 1×Reroll Module` per run and never refresh. Choosing
+applies the upgrade, emits UPGRADE, and either re-rolls offers (pending still
+> 0) or resumes mode 1.
+
+## Enemies
+
+| id | kind | hp | xp | r px | contact | speed px/s | fire ms | bullet dmg | credit |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | Scout | 14 | 3 | 11 | 7 | 135 | — | — | 2 |
+| 1 | Fighter | 32 | 6 | 13 | 9 | 95 | 1500 | 8 | 4 |
+| 2 | Cruiser | 115 | 16 | 21 | 11 | 52 | 2400 | 9 | 8 |
+| 3 | Boss | 1400 / 3000 / 5000 by sector | 70 | 38 | 18 | 46 | 1100 (spread) | 10 | 80 |
+
+Sector scaling: hp ×1.00 / 1.40 / 1.85 (floor), contact & bullet damage ×1.00
+/ 1.15 / 1.30 (floor). Boss HP comes from the sector table (not scaled again);
+boss contact/bullets use the sector damage scaling. Regular alive cap is 70;
+80 enemy slots. Enemies clamp inside the arena (radius margin) and push apart
+pairwise (half overlap each) after moving.
+
+- **Scout**: chases at 135 px/s.
+- **Fighter**: keeps 240–320 px: closes above 320, backs off below 240, strafes
+  perpendicular inside the band (side alternates by slot index). Fires an
+  aimed laser (260 px/s, 4000 ms life) every 1500 ms (+0..400 ms initial).
+- **Cruiser**: chases at 52 px/s; every 2400 ms fires 8 radial plasma orbs at
+  45° steps (180 px/s, 5200 ms life). Initial delay 400..2400 ms.
+- **Boss**: chases at 46 px/s. Timers: 5-way aimed spread (±10°, ±20°, 240
+  px/s, 5200 ms) every 1100 ms; radial orbs every 2600 ms (12 orbs at 30°
+  steps, 190 px/s, 6000 ms); 2 homing missiles at ±10° every 3400 ms (150 px/s,
+  6000 ms, dmg 16×sector scale, 12.5%/tick steering). Phase 2 below 50% hp
+  (`hp*2 < max_hp`): spread/radial/missile intervals ×0.72 (792 / 1872 / 2448
+  ms), radial becomes 16 orbs at 22.5° steps. Entity flags bit2 marks phase 2.
+
+Enemy shots emit ENEMY_SHOT (a = bullet subtype: 0 laser, 1 radial, 2 missile,
+3 boss orb).
+
+## Sectors, wave director, progression
+
+| sector | wave | boss hp | clear bonus | hp scale | dmg scale |
+|---|---|---|---|---|---|
+| 1 | 75 s | 1400 | 35 | 100% | 100% |
+| 2 | 85 s | 3000 | 70 | 140% | 115% |
+| 3 | 95 s | 5000 | 105 | 185% | 130% |
+
+Director (only while no boss is active): the sector wave clock clamps at the
+wave length. Spawn interval drops linearly from 1100 ms to 380 ms over the
+wave. Spawn group size: sector 1 = 1; sector 2 = 1, then 2 from 20 s; sector 3 =
+2, then 3 from 30 s, 4 from 60 s. Composition weights (rng 0..99):
+
+- sector 1: <12 s scouts; <38 s 72% scout / 28% fighter; else 60/28/12 scout/fighter/cruiser.
+- sector 2: <12 s 60/40 scout/fighter; else 46/36/18 scout/fighter/cruiser.
+- sector 3: <12 s 50/40/10; else 40/35/25 scout/fighter/cruiser.
+
+Spawn points are on an arena edge (24 px margin) at least 180 px from the
+player (8 attempts, farthest fallback). When the wave clock reaches the wave
+length the **boss** spawns (boss_active flag, BOSS_SPAWN), regular spawns stop,
+and `sector_time_ms` stays clamped at the wave length.
+
+Boss killed → BOSS_DOWN, +60 raw credit; sector-clear bonus 35×sector (raw)
+paid; SECTOR_CLEAR event:
+- sectors 1–2: sector += 1, `sector_time_ms = 0`, 2 s lull (spawn timer = 2000
+  ms), +15 hull heal capped at hull_max, remaining enemies and enemy bullets
+  cleared (xp orbs, player bullets and missiles in flight survive).
+- sector 3: +120 raw victory bonus, run banked (victory = 1), VICTORY event,
+  mode 4, world cleared.
+
+Player death (hull ≤ 0): bank (victory = 0), DEATH event, mode 3, world cleared.
+ABANDON: bank (victory = 0), DEATH event, mode 3.
+
+### Credits and banking
+
+Every credit gain is scaled immediately by Scavenger
+(`credits_earned` is already × Scavenger; floor, min 1): kill credit
+2/4/8/80, boss bonus 60, sector-clear bonus 35×sector, victory bonus 120.
+`bank_run` adds `credits_earned` to `meta.credits` and
+`meta.lifetime_credits`, increments `runs`, `wins` (victory only),
+`total_kills`, updates `best_sector = max`, `best_time_ms` (fastest victory
+only, 0 = none), `meta.bosses` (total boss kills, incremented at boss death),
+and fills `last_kills/last_sector/last_credits/last_victory/last_time_ms/
+last_level/last_bosses`.
+
+### Meta upgrades (ids 0..6)
+
+| id | name | max | costs | effect per rank |
+|---|---|---|---|---|
+| 0 | Reinforced Frame | 5 | 40,70,110,160,220 | +10 starting hull |
+| 1 | Shield Matrix | 5 | 40,70,110,160,220 | +8 starting shield |
+| 2 | Overcharged Guns | 5 | 60,100,150,210,280 | +5% damage |
+| 3 | Afterburner | 5 | 40,70,110,160,220 | +4% move speed |
+| 4 | Scavenger | 5 | 50,90,140,200,270 | +10% credits |
+| 5 | Reroll Module | 3 | 50,100,170 | +1 starting reroll (base 1) |
+| 6 | Head Start | 4 | 40,80,140,200 | +8% xp gain |
+
+Ranks are stored 4 bits per id in `meta.ranks` (bits 28..31 must be 0).
+
+## Snapshot validation (`game_load`)
+
+Rejects (returns 0, leaves the frame untouched) when the buffer is shorter than
+512 bytes or any of: version ≠ 1; mode > 4; sector outside 1..3; ship_class /
+run_ship / ship_selected ≥ 3; any upgrade rank > max; any meta nibble > max or
+bits 28..31 set; ship mask has bits above 0..2, bit0 clear, or selected ship
+not unlocked; offers longer than id+1 = 10, duplicated, pointing at a maxed
+upgrade, all-zero in mode 2, or any nonzero outside mode 2; `pending_levels`
+zero in mode 2 or nonzero elsewhere; flags bits other than bit0; sector_time >
+wave length; hull_max < 0, hull outside 0..hull_max, hull ≤ 0 in run/level_up;
+shield outside 0..shield_max; level < 1, xp_next < 1, xp ≥ xp_next; boss flag
+with boss_max_hp ≠ sector boss hp or boss_hp outside 1..max, or boss fields
+nonzero without the flag; dash_cd > dash_cd_max (when max > 0), dash_cd_max 0
+in run/level_up, dash_charges > 1, dash_charges inconsistent with
+`dash_cd_ms == 0` in run/level_up.
+
+Loading is not a full save-game: the snapshot carries no entities. On load the
+world is cleared, PRNG re-seeded from the stored seed, aim reset to right,
+timers (spawn/lull/dash/i-frame) reset, event queue cleared, and if the boss
+flag is set the boss entity is respawned on the arena edge with the saved HP.
+`elapsed_ms` is ignored (no offline progress).
+
+## Bot battery (measured 2026-12-27, `blood test --show-output -k battery`)
+
+Bots drive real `tick`s through `apply_aim_packed` and the real offer
+commands at 16 ms input steps. Kiter: aims the nearest enemy, flees enemies
+within 220 px + radius and enemy bullets (130 px, 6-tick lead), stays off the
+walls, pulls gently to center, dashes when an enemy is within 95 px or a bullet
+within 46 px and dash is ready; upgrade priority Twin 100, Rapid 95, Pierce 80,
+Missile 75, Spread 70, Shield 62, Rear 55, Hull 52, Thruster 46, Tractor 30,
+and rerolls a set whose best offer scores < 70 while rerolls last.
+
+| bot | seed | result | time | sector | level | kills |
+|---|---|---|---|---|---|---|
+| idle | 101 | dead | 26.8 s | 1 | 3 | 19 |
+| idle | 202 | dead | 28.7 s | 1 | 3 | 20 |
+| idle | 303 | dead | 28.8 s | 1 | 3 | 20 |
+| naive | 101 | dead | 57.1 s | 1 | 5 | 58 |
+| naive | 202 | dead | 77.6 s | 1 | 6 | 103 |
+| naive | 303 | dead | 63.4 s | 1 | 5 | 68 |
+| kiter | 101 | **victory** | 303.3 s (5.06 min) | 3 | 15 | 754 |
+| kiter | 202 | **victory** | 292.9 s (4.88 min) | 3 | 13 | 778 |
+| kiter | 303 | **victory** | 298.1 s (4.97 min) | 3 | 14 | 762 |
+| kiter | 404 | **victory** | 302.1 s (5.03 min) | 3 | 13 | 769 |
+| kiter | 505 | **victory** | 292.9 s (4.88 min) | 3 | 12 | 786 |
+
+Assertions in `src/voidlance_tests.blood` (`test "battery"`):
+- idle: dead on all 3 seeds, ≤ 60 s.
+- naive: dead (never victory) on all 3 seeds, < 240 s.
+- kiter: victory on ≥ 3 seeds (checked on 5: 101, 202, 303, 404, 505), each
+  240–480 s (4–8 min), sector 3 reached, level ≥ 10 (target band ~12–20).
+
+The ABI-level test in `src/frame_tests.blood` also drives a full kiter run
+through `game_step` (events drained every step) and asserts victory, those
+event types and bank consistency.
+
+## Wasm ABI summary
+
+- Build: `blood build voidlance --cdylib --target wasm32-unknown-unknown -o web/voidlance.wasm`.
+  Final size/hash: see `web/README.md` / `AGENTS.md` (regenerated by `./build.sh`).
+- Exports: `game_open() -> u64`, `game_close(h) -> u32`, `game_step(h, now_ms, cmd, a, b) -> u32`,
+  `game_read(h, out, len) -> u32`, `game_load(h, saved, len, elapsed_ms) -> u32`,
+  `game_meta(out, len) -> u32`, `game_entities(h, out, len) -> u32`,
+  `game_events(h, out, len) -> u32`. Imports: `[]`.
+- Handle = `std.hot` box holding `Frame { s: State, last_ms, acc_ms, input, anchored }`;
+  every export does `try_box_take` + `defer box_put`.
+- Byte maps (snapshot 512 B, meta 1024 B, entities `8 + count×16`, events
+  `4 + count×12`) are in `web/README.md` and asserted by `tools/verify_wasm.mjs`.
+
+## Verification status
+
+- `blood test`: 23 tests (12 core unit + bot battery + 10 frame/ABI tests).
+- `blood check`, `blood lint`: clean (0 findings).
+- `node tools/verify_wasm.mjs`: 383 checks.
+- `./build.sh`: 67,065 bytes, sha256 `a8fcfc3b…7827fd` (rebuild to confirm).
+
+## Open TODOs / known limits
+
+- Elite enemies (entity flag bit1) are wired in the record layout but nothing
+  spawns them yet; `flags` on ships is always 0 (dash cooldown is per-ship in
+  code because the meta ship table has no field for it).
+- Possessed/beam/other weapon archetypes are not implemented (only the 10
+  contract upgrades).
+- Loading a mid-run save restores no enemies (snapshot has no entity block) and
+  resets the director timers to first-spawn defaults; the boss is respawned.
+- `game_events` overflow drops newest events silently (cap 64, contract).
+- No offline progress; `elapsed_ms` is accepted and ignored.
+- Tuning: kiter never drops below ~75 hull on these seeds, so the touch
+  difficulty comes from the bot's perfect dodging; human difficulty may want a
+  second battery (e.g. no-dash or slower-reaction bot) if it needs tightening.

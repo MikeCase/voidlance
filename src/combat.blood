@@ -1,0 +1,1108 @@
+namespace voidlance
+
+// ---------------------------------------------------------------------------
+// Tick simulation: player, weapons, missiles, wave director, enemies, bullets,
+// xp orbs, level-up offers, sector progression, death / victory / abandon.
+// Every function is deterministic integer math; PRNG draws come from s.rng.
+// ---------------------------------------------------------------------------
+
+pub fn sat_sub_u32(a: u32, b: u32) -> u32 { if a > b { a - b } else { 0u32 } }
+pub fn sat_sub_u16(a: u16, b: u16) -> u16 { if a > b { a - b } else { 0u16 } }
+
+/// Q10 (cos, sin) for multiples of 12 degrees (spread pellets, rear turret,
+/// boss missile fan).
+const COS12: i32 = 1002
+const SIN12: i32 = 213
+const COS10: i32 = 1008
+const SIN10: i32 = 178
+const COS20: i32 = 962
+const SIN20: i32 = 350
+const COS30: i32 = 887
+const SIN30: i32 = 512
+const COS22: i32 = 946
+const SIN22: i32 = 392
+const EB_HOMING_STEER: i32 = 128
+
+/// 12-degree table indexed by 1..4 (spread pellets at 12/24/36/48 degrees).
+const SPREAD_COS: [i32; 5] = [1024, 1002, 935, 828, 685]
+const SPREAD_SIN: [i32; 5] = [0, 213, 416, 602, 761]
+
+// ---------------------------------------------------------------------------
+// World / entity bookkeeping
+// ---------------------------------------------------------------------------
+
+pub fn clear_world(mut s: State) {
+    for i in 0..MAX_ENEMIES { s.enemies[i.to_u64()] = zero_enemy() }
+    for i in 0..MAX_PBULLETS { s.pbullets[i.to_u64()] = zero_pbullet() }
+    for i in 0..MAX_EBULLETS { s.ebullets[i.to_u64()] = zero_ebullet() }
+    for i in 0..MAX_ORBS { s.orbs[i.to_u64()] = zero_orb() }
+    for i in 0..MAX_MISSILES { s.missiles[i.to_u64()] = zero_missile() }
+}
+
+/// Clears enemy ships and enemy bullets on a sector transition (keeps xp
+/// orbs, player bullets and missiles in flight).
+pub fn clear_hostiles(mut s: State) {
+    for i in 0..MAX_ENEMIES { s.enemies[i.to_u64()] = zero_enemy() }
+    for i in 0..MAX_EBULLETS { s.ebullets[i.to_u64()] = zero_ebullet() }
+}
+
+priv fn free_enemy_slot(s: State) -> i32 {
+    let slot: i32 = -1
+    for i in 0..MAX_ENEMIES {
+        if s.enemies[i.to_u64()].alive == 0 && slot < 0 { slot = i.to_i32() }
+    }
+    slot
+}
+
+priv fn spawn_pbullet(mut s: State, sub: u8, x: i32, y: i32, dir_x: i32, dir_y: i32, speed: i32, dmg: i32, pierce: i32, life: u16) {
+    let slot: i32 = -1
+    for i in 0..MAX_PBULLETS {
+        if s.pbullets[i.to_u64()].alive == 0 && slot < 0 { slot = i.to_i32() }
+    }
+    if slot < 0 { return }
+    let (vx, vy) = dir_vel(dir_x, dir_y, speed)
+    s.stamp += 1
+    if s.stamp == 0 { s.stamp = 1 }
+    s.pbullets[slot.to_u64()] = PBullet {
+        alive: 1, sub: sub, life_ms: life, x: x, y: y, vx: vx, vy: vy, dmg: dmg,
+        pierce: pierce, stamp: s.stamp,
+    }
+}
+
+priv fn spawn_ebullet(mut s: State, sub: u8, x: i32, y: i32, dir_x: i32, dir_y: i32, speed: i32, dmg: i32, life: u16) {
+    let slot: i32 = -1
+    for i in 0..MAX_EBULLETS {
+        if s.ebullets[i.to_u64()].alive == 0 && slot < 0 { slot = i.to_i32() }
+    }
+    if slot < 0 { return }
+    let (vx, vy) = dir_vel(dir_x, dir_y, speed)
+    s.ebullets[slot.to_u64()] = EBullet {
+        alive: 1, sub: sub, life_ms: life, dmg: dmg, x: x, y: y, vx: vx, vy: vy,
+    }
+}
+
+priv fn spawn_orb(mut s: State, x: i32, y: i32, xp: u32, large: bool) {
+    let slot: i32 = -1
+    for i in 0..MAX_ORBS {
+        if s.orbs[i.to_u64()].alive == 0 && slot < 0 { slot = i.to_i32() }
+    }
+    if slot < 0 { return }
+    let vx = rng_range(mut s, 121).to_i32() - 60
+    let vy = rng_range(mut s, 121).to_i32() - 60
+    let sub: u8 = if large { 1 } else { 0 }
+    s.orbs[slot.to_u64()] = Orb { alive: 1, sub: sub, x: x, y: y, vx: vx, vy: vy, xp: xp }
+}
+
+priv fn spawn_missile(mut s: State, x: i32, y: i32, dir_x: i32, dir_y: i32, dmg: i32) {
+    let slot: i32 = -1
+    for i in 0..MAX_MISSILES {
+        if s.missiles[i.to_u64()].alive == 0 && slot < 0 { slot = i.to_i32() }
+    }
+    if slot < 0 { return }
+    let ox = x + (dir_x.to_i64() * MISSILE_MUZZLE.to_i64() / 1024).to_i32()
+    let oy = y + (dir_y.to_i64() * MISSILE_MUZZLE.to_i64() / 1024).to_i32()
+    let (vx, vy) = dir_vel(dir_x, dir_y, MISSILE_SPEED_PX_S)
+    s.missiles[slot.to_u64()] = Missile {
+        alive: 1, life_ms: MISSILE_LIFE_MS.to_u16(), x: ox, y: oy, vx: vx, vy: vy,
+        dmg: dmg, target: -1,
+    }
+}
+
+/// Random arena-edge point at least SPAWN_MIN_PLAYER_DIST from the player
+/// (best of SPAWN_ATTEMPTS tries; falls back to the farthest attempt).
+priv fn edge_pos_far(mut s: State) -> (i32, i32) {
+    let margin = SPAWN_EDGE_MARGIN
+    let span_w = (WORLD_W - 2 * margin).to_u32()
+    let span_h = (WORLD_H - 2 * margin).to_u32()
+    let min2 = max_dist2_i64(SPAWN_MIN_PLAYER_DIST)
+    let best_x = margin
+    let best_y = margin
+    let best_d: i64 = -1
+    let attempt: u32 = 0
+    while attempt < SPAWN_ATTEMPTS {
+        let edge = rng_range(mut s, 4)
+        let rx = margin + rng_range(mut s, span_w).to_i32()
+        let ry = margin + rng_range(mut s, span_h).to_i32()
+        let x = if edge == 0 || edge == 1 { rx } else if edge == 2 { margin } else { WORLD_W - margin }
+        let y = if edge == 0 { margin } else if edge == 1 { WORLD_H - margin } else { ry }
+        let dd = dist2(x, y, s.px, s.py)
+        if dd >= min2 { return (x, y) }
+        if dd > best_d { best_d = dd; best_x = x; best_y = y }
+        attempt += 1
+    }
+    (best_x, best_y)
+}
+
+priv fn spawn_enemy(mut s: State, kind: u32, x: i32, y: i32) {
+    let slot = free_enemy_slot(s)
+    if slot < 0 { return }
+    let hp = enemy_hp_for(kind, s.sector)
+    let e = zero_enemy()
+    e.alive = 1
+    e.kind = kind.to_u8()
+    e.x = x
+    e.y = y
+    e.hp = hp
+    e.max_hp = hp
+    match kind {
+        1 => { e.fire_cd = enemy_fire_ms(kind) + rng_range(mut s, 400) }
+        2 => { e.fire_cd = 400 + rng_range(mut s, enemy_fire_ms(kind) - 400) }
+        3 => {
+            e.fire_cd = enemy_fire_ms(kind)
+            e.fire_cd2 = BOSS_RADIAL_MS
+            e.fire_cd3 = BOSS_MISSILES_MS
+        }
+        _ => {}
+    }
+    s.enemies[slot.to_u64()] = e
+    if kind == EN_BOSS {
+        s.boss_hp = hp
+        s.boss_max_hp = hp
+        s.flags |= 1u32
+    }
+}
+
+pub fn spawn_boss(mut s: State) {
+    if boss_index(s) >= 0 { return }
+    let (x, y) = edge_pos_far(mut s)
+    spawn_enemy(mut s, EN_BOSS, x, y)
+    let hp = sector_boss_hp(s.sector).to_u32()
+    emit(mut s, EV_BOSS_SPAWN, s.sector.to_u8(), 0, x, y, hp)
+}
+
+// ---------------------------------------------------------------------------
+// Run lifecycle + commands
+// ---------------------------------------------------------------------------
+
+pub fn start_run(mut s: State, ship: u32, seed: u32) -> bool {
+    if ship >= SHIP_COUNT || !ship_is_unlocked(s, ship) { return false }
+    if s.mode != MODE_TITLE && s.mode != MODE_DEAD && s.mode != MODE_VICTORY { return false }
+    let sd = if seed == 0 { DEFAULT_SEED } else { seed }
+    s.mode = MODE_RUN
+    s.sector = 1
+    s.ship_class = ship
+    s.run_ship = ship
+    s.run_time_ms = 0
+    s.sector_time_ms = 0
+    s.kills = 0
+    s.level = 1
+    s.xp = 0
+    s.xp_next = xp_next_for(1)
+    s.credits_earned = 0
+    s.pending_levels = 0
+    s.rerolls = 1 + meta_rank(s, MU_REROLL)
+    s.flags = 0
+    s.boss_hp = 0
+    s.boss_max_hp = 0
+    s.bosses_killed = 0
+    s.seed = sd
+    s.rng = seed_rng(sd)
+    s.upgrades = [0; 10]
+    s.offers = [0; 3]
+    apply_meta_start(mut s)
+    s.px = WORLD_W / 2
+    s.py = WORLD_H / 2
+    s.pvx = 0
+    s.pvy = 0
+    s.dash_cd_ms = 0
+    s.dash_cd_max_ms = dash_cd_ms(s)
+    s.invuln_ms = 0
+    s.fire_cd_ms = 0
+    s.missile_cd_ms = 0
+    s.dash_timer_ms = 0
+    s.dash_dir_x = 0
+    s.dash_dir_y = 0
+    s.since_damage_ms = SHIELD_DELAY_MS
+    s.regen_acc_ms = 0
+    s.aim_x = 1024
+    s.aim_y = 0
+    s.dash_charges = 1
+    s.spawn_timer_ms = 600
+    s.spawn_index = 0
+    s.lull_ms = 0
+    s.stamp = 1
+    clear_world(mut s)
+    clear_events(mut s)
+    emit(mut s, EV_RUN_START, ship.to_u8(), 0, s.px, s.py, sd)
+    true
+}
+
+pub fn abandon_run(mut s: State) -> bool {
+    if s.mode != MODE_RUN && s.mode != MODE_LEVEL_UP { return false }
+    let banked = bank_run(mut s, false)
+    emit(mut s, EV_DEATH, s.sector.to_u8(), 0, s.px, s.py, banked)
+    s.offers = [0; 3]
+    s.pending_levels = 0
+    s.mode = MODE_DEAD
+    clear_world(mut s)
+    true
+}
+
+pub fn dismiss_run(mut s: State) -> bool {
+    if s.mode != MODE_DEAD && s.mode != MODE_VICTORY { return false }
+    s.mode = MODE_TITLE
+    s.offers = [0; 3]
+    s.pending_levels = 0
+    clear_world(mut s)
+    true
+}
+
+/// Decodes the packed aim (i16 dx low 16 bits, i16 dy high 16 bits) into a
+/// Q10 unit aim direction. (0, 0) keeps the previous aim.
+pub fn apply_aim_packed(mut s: State, b: u32) {
+    let rx: u16 = (b & 0xFFFFu32).to_u16()
+    let ry: u16 = ((b >> 16) & 0xFFFFu32).to_u16()
+    let dx = rx.to_i16().to_i32()
+    let dy = ry.to_i16().to_i32()
+    if dx == 0 && dy == 0 { return }
+    let (nx, ny) = norm_q10(dx.to_i64(), dy.to_i64())
+    if nx == 0 && ny == 0 { return }
+    s.aim_x = nx
+    s.aim_y = ny
+}
+
+/// Re-initialises the internal (non-snapshot) parts after a valid load:
+/// fresh PRNG from the seed, cleared entities and event queue, default aim,
+/// and the boss entity restored when the boss flag is set.
+pub fn resume_loaded(mut s: State) {
+    s.rng = seed_rng(s.seed)
+    s.aim_x = 1024
+    s.aim_y = 0
+    s.dash_timer_ms = 0
+    s.dash_dir_x = 0
+    s.dash_dir_y = 0
+    s.since_damage_ms = SHIELD_DELAY_MS
+    s.regen_acc_ms = 0
+    s.spawn_index = 0
+    s.lull_ms = 0
+    s.stamp = 1
+    s.missile_cd_ms = 0
+    s.spawn_timer_ms = 600
+    if s.mode == MODE_RUN || s.mode == MODE_LEVEL_UP {
+        s.dash_charges = if s.dash_cd_ms == 0 { 1u32 } else { 0u32 }
+    }
+    clear_world(mut s)
+    clear_events(mut s)
+    if boss_is_active(s) && s.boss_hp > 0 {
+        let saved_hp = s.boss_hp
+        let saved_max = s.boss_max_hp
+        let (bx, by) = edge_pos_far(mut s)
+        spawn_enemy(mut s, EN_BOSS, bx, by)
+        let bi = boss_index(s)
+        if bi >= 0 {
+            s.enemies[bi.to_u64()].hp = saved_hp
+            s.enemies[bi.to_u64()].max_hp = saved_max
+        }
+        s.boss_hp = saved_hp
+        s.boss_max_hp = saved_max
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Player: movement, dash, shield regen, weapons
+// ---------------------------------------------------------------------------
+
+priv fn shield_regen(mut s: State) {
+    if s.since_damage_ms < SHIELD_DELAY_MS { s.regen_acc_ms = 0; return }
+    if s.shield >= s.shield_max || s.shield_max <= 0 { return }
+    s.regen_acc_ms += TICK_MS
+    if s.regen_acc_ms >= 1000 {
+        s.regen_acc_ms -= 1000
+        let rate = shield_regen_per_s(s)
+        s.shield = min_i32(s.shield_max, s.shield + rate)
+    }
+}
+
+priv fn player_move(mut s: State, input: u32) {
+    let ix: i32 = (if (input & BTN_RIGHT) != 0 { 1 } else { 0 }) - (if (input & BTN_LEFT) != 0 { 1 } else { 0 })
+    let iy: i32 = (if (input & BTN_DOWN) != 0 { 1 } else { 0 }) - (if (input & BTN_UP) != 0 { 1 } else { 0 })
+    let (mx, my) = if ix != 0 && iy != 0 { (ix * 724, iy * 724) } else { (ix * 1024, iy * 1024) }
+    if (input & BTN_DASH) != 0 && s.dash_cd_ms == 0 && s.dash_timer_ms == 0 {
+        let ddx = if ix != 0 || iy != 0 { mx } else { s.aim_x }
+        let ddy = if ix != 0 || iy != 0 { my } else { s.aim_y }
+        s.dash_dir_x = ddx
+        s.dash_dir_y = ddy
+        s.dash_timer_ms = DASH_MS
+        s.dash_cd_ms = s.dash_cd_max_ms
+        s.invuln_ms = max_u32(s.invuln_ms, DASH_IFRAMES_MS)
+        emit(mut s, EV_DASH, 0, 0, s.px, s.py, 0)
+    }
+    let speed = move_speed_px_s(s)
+    let dashing = s.dash_timer_ms > 0
+    let (vx, vy) = if dashing {
+        let ds = speed * DASH_SPEED_PCT / 100
+        dir_vel(s.dash_dir_x, s.dash_dir_y, ds)
+    } else if ix != 0 || iy != 0 {
+        dir_vel(mx, my, speed)
+    } else {
+        (0i32, 0i32)
+    }
+    s.pvx = vx
+    s.pvy = vy
+    s.px = clamp_i32(s.px + vx, PLAYER_RADIUS, WORLD_W - PLAYER_RADIUS)
+    s.py = clamp_i32(s.py + vy, PLAYER_RADIUS, WORLD_H - PLAYER_RADIUS)
+    if dashing { s.dash_timer_ms = sat_sub_u32(s.dash_timer_ms, TICK_MS) }
+    s.dash_charges = if s.dash_cd_ms == 0 { 1 } else { 0 }
+}
+
+priv fn player_fire(mut s: State) {
+    let interval = fire_interval_ms(s)
+    s.fire_cd_ms = interval
+    let ax = s.aim_x
+    let ay = s.aim_y
+    let px = s.px
+    let py = s.py
+    let mox = px + (ax.to_i64() * 14 * SUB.to_i64() / 1024).to_i32()
+    let moy = py + (ay.to_i64() * 14 * SUB.to_i64() / 1024).to_i32()
+    let pierce = upgrade_rank(s, UP_PIERCE).to_i32()
+    // Pulse lanes: 1 + Twin Cannon ranks, parallel offsets of 10 px.
+    let lanes = 1 + upgrade_rank(s, UP_TWIN)
+    let pdmg = bolt_damage(s, 100)
+    let perp_x = -ay
+    let perp_y = ax
+    for i in 0..lanes {
+        let k = (2 * i).to_i32() - (lanes - 1).to_i32()
+        let off = k * LANE_SPACING / 2
+        let ox = (perp_x.to_i64() * off.to_i64() / 1024).to_i32()
+        let oy = (perp_y.to_i64() * off.to_i64() / 1024).to_i32()
+        spawn_pbullet(mut s, W_PULSE, px + ox, py + oy, ax, ay, BOLT_SPEED_PX_S, pdmg, pierce, BOLT_LIFE_MS.to_u16())
+    }
+    emit(mut s, EV_SHOT, W_PULSE, 0, mox, moy, 0)
+    // Spread Shot: one side pellet per rank, alternating sides, 12 deg each.
+    let spread = upgrade_rank(s, UP_SPREAD)
+    if spread > 0 {
+        let sdmg = bolt_damage(s, SPREAD_DMG_PCT)
+        let j: u32 = 1
+        while j <= spread {
+            let idx = ((j + 1) / 2).to_u64()
+            let c = SPREAD_COS[idx]
+            let sn = SPREAD_SIN[idx]
+            let sgn: i32 = if (j % 2) == 1 { 1 } else { -1 }
+            let (rx, ry) = rot_q10(ax, ay, c, sgn * sn)
+            spawn_pbullet(mut s, W_SPREAD, px, py, rx, ry, SPREAD_SPEED_PX_S, sdmg, pierce, SPREAD_LIFE_MS.to_u16())
+            j += 1
+        }
+        emit(mut s, EV_SHOT, W_SPREAD, 0, mox, moy, 0)
+    }
+    // Rear Turret: rank 1 one rear stream, rank 2 two streams at +/-12 deg.
+    let rear = upgrade_rank(s, UP_REAR)
+    if rear > 0 {
+        let rdmg = bolt_damage(s, REAR_DMG_PCT)
+        let bx = -ax
+        let by = -ay
+        if rear == 1 {
+            spawn_pbullet(mut s, W_REAR, px, py, bx, by, REAR_SPEED_PX_S, rdmg, pierce, BOLT_LIFE_MS.to_u16())
+        } else {
+            let (r1x, r1y) = rot_q10(bx, by, COS12, SIN12)
+            let (r2x, r2y) = rot_q10(bx, by, COS12, -SIN12)
+            spawn_pbullet(mut s, W_REAR, px, py, r1x, r1y, REAR_SPEED_PX_S, rdmg, pierce, BOLT_LIFE_MS.to_u16())
+            spawn_pbullet(mut s, W_REAR, px, py, r2x, r2y, REAR_SPEED_PX_S, rdmg, pierce, BOLT_LIFE_MS.to_u16())
+        }
+        emit(mut s, EV_SHOT, W_REAR, 0, px, py, 0)
+    }
+}
+
+priv fn launch_missiles(mut s: State) {
+    let rack = upgrade_rank(s, UP_MISSILE)
+    if rack == 0 { return }
+    s.missile_cd_ms = MISSILE_CD_MS
+    let mdmg = missile_damage(s)
+    let ax = s.aim_x
+    let ay = s.aim_y
+    for m in 0..rack {
+        let sgn: i32 = if (m % 2) == 0 { 1 } else { -1 }
+        let (dx, dy) = rot_q10(ax, ay, COS10, sgn * SIN10)
+        spawn_missile(mut s, s.px, s.py, dx, dy, mdmg)
+    }
+    let mox = s.px + (ax.to_i64() * 14 * SUB.to_i64() / 1024).to_i32()
+    let moy = s.py + (ay.to_i64() * 14 * SUB.to_i64() / 1024).to_i32()
+    emit(mut s, EV_SHOT, W_MISSILE, 0, mox, moy, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Enemies: damage, death, rewards, sector progression
+// ---------------------------------------------------------------------------
+
+pub fn boss_down(mut s: State, x: i32, y: i32) {
+    let sector = s.sector
+    s.bosses_killed += 1
+    s.meta_bosses += 1
+    s.boss_hp = 0
+    s.boss_max_hp = 0
+    s.flags &= ~1u32
+    emit(mut s, EV_BOSS_DOWN, sector.to_u8(), 0, x, y, BOSS_BONUS)
+    credit_add(mut s, BOSS_BONUS)
+    let bonus = sector_credit_bonus(sector)
+    credit_add(mut s, bonus)
+    emit(mut s, EV_SECTOR_CLEAR, sector.to_u8(), 0, s.px, s.py, bonus)
+    if sector >= SECTOR_COUNT {
+        credit_add(mut s, VICTORY_BONUS)
+        let banked = bank_run(mut s, true)
+        emit(mut s, EV_VICTORY, 0, 0, s.px, s.py, banked)
+        s.mode = MODE_VICTORY
+        s.offers = [0; 3]
+        s.pending_levels = 0
+        clear_world(mut s)
+    } else {
+        s.sector = sector + 1
+        s.sector_time_ms = 0
+        s.lull_ms = LULL_MS
+        s.spawn_timer_ms = LULL_MS
+        s.spawn_index = 0
+        s.hull = min_i32(s.hull_max, s.hull + SECTOR_CLEAR_HEAL)
+        clear_hostiles(mut s)
+    }
+}
+
+pub fn kill_enemy(mut s: State, idx: u32) {
+    let idx64 = idx.to_u64()
+    if s.enemies[idx64].alive == 0 { return }
+    let kind = s.enemies[idx64].kind.to_u32()
+    let ex = s.enemies[idx64].x
+    let ey = s.enemies[idx64].y
+    s.enemies[idx64].alive = 0
+    let xp = enemy_xp(kind)
+    let raw = enemy_credit(kind)
+    s.kills += 1
+    spawn_orb(mut s, ex, ey, xp, kind == EN_BOSS)
+    credit_add(mut s, raw)
+    emit(mut s, EV_KILL, kind.to_u8(), clamp_i16(xp.to_i32()).to_u16(), ex, ey, raw)
+    if kind == EN_BOSS {
+        boss_down(mut s, ex, ey)
+    }
+}
+
+pub fn damage_enemy(mut s: State, idx: u32, dmg: i32) {
+    let idx64 = idx.to_u64()
+    if s.enemies[idx64].alive == 0 { return }
+    let kind = s.enemies[idx64].kind.to_u32()
+    let ex = s.enemies[idx64].x
+    let ey = s.enemies[idx64].y
+    s.enemies[idx64].hp -= dmg
+    s.enemies[idx64].flash_ms = ENEMY_FLASH_MS
+    if kind == EN_BOSS {
+        s.boss_hp = max_i32(0, s.enemies[idx64].hp)
+    }
+    emit(mut s, EV_HIT, KIND_ENEMY, clamp_i16(dmg).to_u16(), ex, ey, kind)
+    if s.enemies[idx64].hp <= 0 {
+        kill_enemy(mut s, idx)
+    }
+}
+
+priv fn explode_missile(mut s: State, x: i32, y: i32, dmg: i32) {
+    for i in 0..MAX_ENEMIES {
+        let idx = i.to_u64()
+        if s.enemies[idx].alive != 0 {
+            let e = s.enemies[idx]
+            let rr = (enemy_radius_px(e.kind.to_u32()) * SUB + MISSILE_SPLASH).to_i64()
+            if dist2(x, y, e.x, e.y) <= rr * rr {
+                damage_enemy(mut s, i, dmg)
+                if s.mode != MODE_RUN { return }
+            }
+        }
+    }
+}
+
+priv fn nearest_enemy(s: State, x: i32, y: i32) -> i32 {
+    let best: i32 = -1
+    let best_d: i64 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 {
+            let d = dist2(x, y, e.x, e.y)
+            if best < 0 || d < best_d {
+                best = i.to_i32()
+                best_d = d
+            }
+        }
+    }
+    best
+}
+
+priv fn missiles_update(mut s: State) {
+    for i in 0..MAX_MISSILES {
+        let idx = i.to_u64()
+        let m = s.missiles[idx]
+        if m.alive != 0 {
+            m.life_ms = sat_sub_u16(m.life_ms, TICK_MS.to_u16())
+            if m.life_ms == 0 {
+                m.alive = 0
+            } else {
+                let tgt = m.target
+                if tgt >= 0 && s.enemies[tgt.to_u64()].alive == 0 { tgt = -1 }
+                if tgt < 0 {
+                    tgt = nearest_enemy(s, m.x, m.y)
+                    m.target = tgt
+                }
+                if tgt >= 0 {
+                    let e = s.enemies[tgt.to_u64()]
+                    let (des_x, des_y) = norm_q10((e.x - m.x).to_i64(), (e.y - m.y).to_i64())
+                    let (cur_x, cur_y) = norm_q10(m.vx.to_i64(), m.vy.to_i64())
+                    let nx = (cur_x.to_i64() * (1024 - MISSILE_HOMING_STEER).to_i64()
+                        + des_x.to_i64() * MISSILE_HOMING_STEER.to_i64()) / 1024
+                    let ny = (cur_y.to_i64() * (1024 - MISSILE_HOMING_STEER).to_i64()
+                        + des_y.to_i64() * MISSILE_HOMING_STEER.to_i64()) / 1024
+                    let (vx, vy) = dir_vel(nx.to_i32(), ny.to_i32(), MISSILE_SPEED_PX_S)
+                    m.vx = vx
+                    m.vy = vy
+                }
+                m.x += m.vx
+                m.y += m.vy
+                let hit: i32 = -1
+                for j in 0..MAX_ENEMIES {
+                    let e = s.enemies[j.to_u64()]
+                    if e.alive != 0 {
+                        let rr = (enemy_radius_px(e.kind.to_u32()) * SUB + MISSILE_R).to_i64()
+                        if dist2(m.x, m.y, e.x, e.y) <= rr * rr {
+                            hit = j.to_i32()
+                        }
+                    }
+                }
+                if hit >= 0 {
+                    m.alive = 0
+                    let ex = m.x
+                    let ey = m.y
+                    let dmg = m.dmg
+                    s.missiles[idx] = m
+                    explode_missile(mut s, ex, ey, dmg)
+                    if s.mode != MODE_RUN { return }
+                } else if m.x < -64 * SUB || m.x > WORLD_W + 64 * SUB || m.y < -64 * SUB || m.y > WORLD_H + 64 * SUB {
+                    m.alive = 0
+                }
+            }
+            s.missiles[idx] = m
+        }
+    }
+}
+
+priv fn pbullets_update(mut s: State) {
+    for i in 0..MAX_PBULLETS {
+        let idx = i.to_u64()
+        let b = s.pbullets[idx]
+        if b.alive != 0 {
+            b.life_ms = sat_sub_u16(b.life_ms, TICK_MS.to_u16())
+            if b.life_ms == 0 {
+                b.alive = 0
+            } else {
+                b.x += b.vx
+                b.y += b.vy
+                if b.x < -64 * SUB || b.x > WORLD_W + 64 * SUB || b.y < -64 * SUB || b.y > WORLD_H + 64 * SUB {
+                    b.alive = 0
+                } else {
+                    for j in 0..MAX_ENEMIES {
+                        if b.alive != 0 {
+                            let ej = j.to_u64()
+                            let e = s.enemies[ej]
+                            if e.alive != 0 && e.hit_stamp != b.stamp {
+                                let rr = (enemy_radius_px(e.kind.to_u32()) * SUB + PLAYER_BULLET_R).to_i64()
+                                if dist2(b.x, b.y, e.x, e.y) <= rr * rr {
+                                    s.enemies[ej].hit_stamp = b.stamp
+                                    damage_enemy(mut s, j, b.dmg)
+                                    if b.pierce > 0 { b.pierce -= 1 } else { b.alive = 0 }
+                                    if s.mode != MODE_RUN {
+                                        s.pbullets[idx] = b
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            s.pbullets[idx] = b
+        }
+    }
+}
+
+pub fn damage_player(mut s: State, dmg_in: i32) {
+    if s.invuln_ms > 0 || s.dash_timer_ms > 0 { return }
+    let dmg = if dmg_in < 1 { 1 } else { dmg_in }
+    s.since_damage_ms = 0
+    s.regen_acc_ms = 0
+    let remaining = dmg
+    if s.shield > 0 {
+        let absorbed = min_i32(s.shield, remaining)
+        s.shield -= absorbed
+        remaining -= absorbed
+        emit(mut s, EV_PLAYER_HIT, 1, clamp_i16(absorbed).to_u16(), s.px, s.py, 0)
+        if s.shield == 0 {
+            emit(mut s, EV_SHIELD_BREAK, 0, 0, s.px, s.py, 0)
+        }
+    }
+    if remaining > 0 && s.hull > 0 {
+        let dealt = min_i32(s.hull, remaining)
+        s.hull -= dealt
+        remaining -= dealt
+        emit(mut s, EV_PLAYER_HIT, 0, clamp_i16(dealt).to_u16(), s.px, s.py, 0)
+    }
+    s.invuln_ms = IFRAMES_MS
+    if s.hull <= 0 {
+        s.hull = 0
+        die(mut s)
+    }
+}
+
+priv fn die(mut s: State) {
+    let banked = bank_run(mut s, false)
+    emit(mut s, EV_DEATH, s.sector.to_u8(), 0, s.px, s.py, banked)
+    s.mode = MODE_DEAD
+    s.offers = [0; 3]
+    s.pending_levels = 0
+    clear_world(mut s)
+}
+
+priv fn ebullets_update(mut s: State) {
+    for i in 0..MAX_EBULLETS {
+        let idx = i.to_u64()
+        let b = s.ebullets[idx]
+        if b.alive != 0 {
+            b.life_ms = sat_sub_u16(b.life_ms, TICK_MS.to_u16())
+            if b.life_ms == 0 {
+                b.alive = 0
+            } else {
+                if b.sub == EB_MISSILE {
+                    let (des_x, des_y) = norm_q10((s.px - b.x).to_i64(), (s.py - b.y).to_i64())
+                    let (cur_x, cur_y) = norm_q10(b.vx.to_i64(), b.vy.to_i64())
+                    let nx = (cur_x.to_i64() * (1024 - EB_HOMING_STEER).to_i64() + des_x.to_i64() * EB_HOMING_STEER.to_i64()) / 1024
+                    let ny = (cur_y.to_i64() * (1024 - EB_HOMING_STEER).to_i64() + des_y.to_i64() * EB_HOMING_STEER.to_i64()) / 1024
+                    let (vx, vy) = dir_vel(nx.to_i32(), ny.to_i32(), BOSS_MISSILE_SPEED_PX_S)
+                    b.vx = vx
+                    b.vy = vy
+                }
+                b.x += b.vx
+                b.y += b.vy
+                if b.x < -64 * SUB || b.x > WORLD_W + 64 * SUB || b.y < -64 * SUB || b.y > WORLD_H + 64 * SUB {
+                    b.alive = 0
+                } else {
+                    let rr = (ENEMY_BULLET_R + PLAYER_RADIUS).to_i64()
+                    if dist2(b.x, b.y, s.px, s.py) <= rr * rr {
+                        if s.invuln_ms == 0 && s.dash_timer_ms == 0 {
+                            b.alive = 0
+                            damage_player(mut s, b.dmg)
+                            if s.mode != MODE_RUN {
+                                s.ebullets[idx] = b
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            s.ebullets[idx] = b
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XP orbs + level-up
+// ---------------------------------------------------------------------------
+
+priv fn orbs_update(mut s: State) {
+    let magnet = magnet_radius(s)
+    let mag2 = magnet.to_i64() * magnet.to_i64()
+    let pick2 = ORB_PICKUP_R.to_i64() * ORB_PICKUP_R.to_i64()
+    let pct = xp_gain_pct(s)
+    for i in 0..MAX_ORBS {
+        let idx = i.to_u64()
+        let o = s.orbs[idx]
+        if o.alive != 0 {
+            let d2 = dist2(o.x, o.y, s.px, s.py)
+            if d2 <= pick2 {
+                let gain = (o.xp.to_i64() * pct.to_i64() / 100).to_u32()
+                if gain < 1 { gain = 1 }
+                s.xp += gain
+                emit(mut s, EV_PICKUP, 0, clamp_i16(gain.to_i32()).to_u16(), o.x, o.y, s.xp)
+                o.alive = 0
+            } else if d2 <= mag2 {
+                let (dir_x, dir_y) = norm_q10((s.px - o.x).to_i64(), (s.py - o.y).to_i64())
+                let (vx, vy) = dir_vel(dir_x, dir_y, ORB_SPEED_PX_S)
+                o.vx = vx
+                o.vy = vy
+                o.x += vx
+                o.y += vy
+            } else {
+                o.x += o.vx
+                o.y += o.vy
+                o.vx = o.vx * 84 / 100
+                o.vy = o.vy * 84 / 100
+                o.x = clamp_i32(o.x, 0, WORLD_W)
+                o.y = clamp_i32(o.y, 0, WORLD_H)
+            }
+            s.orbs[idx] = o
+        }
+    }
+    while s.xp >= s.xp_next {
+        s.xp -= s.xp_next
+        s.level += 1
+        s.pending_levels += 1
+        s.xp_next = xp_next_for(s.level)
+        emit(mut s, EV_LEVEL_UP, clamp_u8(s.level.to_i32()),
+            clamp_i16(s.pending_levels.to_i32()).to_u16(), s.px, s.py, 0)
+    }
+    if s.pending_levels > 0 && s.mode == MODE_RUN {
+        open_offers(mut s, false)
+        s.mode = MODE_LEVEL_UP
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offers: roll (3 distinct upgrades below max rank), choose, reroll
+// ---------------------------------------------------------------------------
+
+pub fn open_offers(mut s: State, exclude: bool) {
+    let all: [u32; 10] = [0; 10]
+    let noncur: [u32; 10] = [0; 10]
+    let nall: u32 = 0
+    let nnon: u32 = 0
+    for id in 0..UPGRADE_COUNT {
+        let id64 = id.to_u64()
+        if s.upgrades[id64] < upgrade_max_rank(id) {
+            all[nall.to_u64()] = id
+            nall += 1
+            let is_cur = s.offers[0] == id + 1 || s.offers[1] == id + 1 || s.offers[2] == id + 1
+            if !is_cur {
+                noncur[nnon.to_u64()] = id
+                nnon += 1
+            }
+        }
+    }
+    let use_non = exclude && nnon >= OFFER_COUNT
+    let pool = if use_non { noncur } else { all }
+    let n = if use_non { nnon } else { nall }
+    let k = min_u32(n, OFFER_COUNT)
+    let i: u32 = 0
+    while i < k {
+        let rem = n - i
+        let j = i + rng_range(mut s, rem)
+        let tmp = pool[i.to_u64()]
+        pool[i.to_u64()] = pool[j.to_u64()]
+        pool[j.to_u64()] = tmp
+        i += 1
+    }
+    s.offers = [0; 3]
+    i = 0
+    while i < k {
+        s.offers[i.to_u64()] = pool[i.to_u64()] + 1
+        i += 1
+    }
+}
+
+pub fn choose_offer(mut s: State, slot: u32) -> bool {
+    if s.mode != MODE_LEVEL_UP { return false }
+    if slot >= OFFER_COUNT { return false }
+    let v = s.offers[slot.to_u64()]
+    if v == 0 || v > UPGRADE_COUNT { return false }
+    let id = v - 1
+    let r = s.upgrades[id.to_u64()]
+    if r >= upgrade_max_rank(id) { return false }
+    let nr = r + 1
+    s.upgrades[id.to_u64()] = nr
+    if id == UP_HULL {
+        s.hull_max += HULL_PLATE_MAX
+        s.hull = min_i32(s.hull_max, s.hull + HULL_PLATE_HEAL)
+    }
+    if id == UP_SHIELD {
+        s.shield_max += SHIELD_CAP_MAX
+        s.shield = min_i32(s.shield_max, s.shield + SHIELD_CAP_MAX)
+    }
+    emit(mut s, EV_UPGRADE, id.to_u8(), clamp_i16(nr.to_i32()).to_u16(), s.px, s.py, 0)
+    s.pending_levels -= 1
+    if s.pending_levels > 0 {
+        open_offers(mut s, false)
+    } else {
+        s.offers = [0; 3]
+        s.mode = MODE_RUN
+    }
+    true
+}
+
+pub fn reroll_offers(mut s: State) -> bool {
+    if s.mode != MODE_LEVEL_UP || s.rerolls == 0 { return false }
+    s.rerolls -= 1
+    open_offers(mut s, true)
+    emit(mut s, EV_REROLL, clamp_u8(s.rerolls.to_i32()), 0, 0, 0, 0)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Wave director
+// ---------------------------------------------------------------------------
+
+priv fn spawn_interval(s: State) -> u32 {
+    let wave = sector_wave_ms(s.sector)
+    let span = SPAWN_INTERVAL_START_MS - SPAWN_INTERVAL_END_MS
+    let dec = min_u32((span.to_u64() * s.sector_time_ms / wave).to_u32(), span)
+    SPAWN_INTERVAL_START_MS - dec
+}
+
+priv fn spawn_count(s: State) -> u32 {
+    let e = s.sector_time_ms
+    match s.sector {
+        1 => 1,
+        2 => if e >= 20000 { 2 } else { 1 },
+        _ => if e >= 60000 { 4 } else if e >= 30000 { 3 } else { 2 },
+    }
+}
+
+priv fn pick_kind(mut s: State) -> u32 {
+    let e = s.sector_time_ms
+    let r = rng_range(mut s, 100)
+    match s.sector {
+        1 => {
+            if e < 12000 { 0 }
+            else if e < 38000 { if r < 72 { 0 } else { 1 } }
+            else { if r < 60 { 0 } else if r < 88 { 1 } else { 2 } }
+        }
+        2 => {
+            if e < 12000 { if r < 60 { 0 } else { 1 } }
+            else { if r < 46 { 0 } else if r < 82 { 1 } else { 2 } }
+        }
+        _ => {
+            if e < 12000 { if r < 50 { 0 } else if r < 90 { 1 } else { 2 } }
+            else { if r < 40 { 0 } else if r < 75 { 1 } else { 2 } }
+        }
+    }
+}
+
+priv fn spawn_director(mut s: State) {
+    if boss_is_active(s) { return }
+    let wave = sector_wave_ms(s.sector)
+    if s.sector_time_ms >= wave {
+        spawn_boss(mut s)
+        return
+    }
+    if s.lull_ms > 0 { s.lull_ms = sat_sub_u32(s.lull_ms, TICK_MS) }
+    if s.spawn_timer_ms > TICK_MS {
+        s.spawn_timer_ms -= TICK_MS
+        return
+    }
+    s.spawn_timer_ms = spawn_interval(s)
+    let count = spawn_count(s)
+    for _c in 0..count {
+        if count_alive_enemies_regular(s) < ENEMY_ALIVE_CAP {
+            let kind = pick_kind(mut s)
+            let (x, y) = edge_pos_far(mut s)
+            spawn_enemy(mut s, kind, x, y)
+            s.spawn_index += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enemy AI
+// ---------------------------------------------------------------------------
+
+priv fn update_enemy(mut s: State, i: u32) {
+    let idx = i.to_u64()
+    let e = s.enemies[idx]
+    if e.alive == 0 { return }
+    let k = e.kind.to_u32()
+    let sdmg = sector_dmg_pct(s.sector)
+    let dx = (s.px - e.x).to_i64()
+    let dy = (s.py - e.y).to_i64()
+    let d2 = dx * dx + dy * dy
+    let dist = isqrt_u64(d2.to_u64()).to_i64()
+    let (tx, ty) = norm_q10(dx, dy)
+    let speed = enemy_speed_px_s(k)
+    let ne = e
+    if ne.flash_ms > 0 {
+        ne.flash_ms = if ne.flash_ms <= TICK_MS.to_u16() { 0u16 } else { ne.flash_ms - TICK_MS.to_u16() }
+    }
+    let (mvx, mvy) = match k {
+        0 => (tx, ty),
+        1 => {
+            if dist > FIGHTER_RANGE_MAX.to_i64() {
+                (tx, ty)
+            } else if dist < FIGHTER_RANGE_MIN.to_i64() {
+                (-tx, -ty)
+            } else {
+                let sg: i32 = if (i % 2) == 0 { 1 } else { -1 }
+                (-ty * sg, tx * sg)
+            }
+        }
+        2 => (tx, ty),
+        _ => (tx, ty),
+    }
+    if mvx != 0 || mvy != 0 {
+        let (vx, vy) = dir_vel(mvx, mvy, speed)
+        ne.vx = vx
+        ne.vy = vy
+        ne.x += vx
+        ne.y += vy
+    } else {
+        ne.vx = 0
+        ne.vy = 0
+    }
+    match k {
+        1 => {
+            ne.fire_cd = sat_sub_u32(ne.fire_cd, TICK_MS)
+            if ne.fire_cd == 0 {
+                ne.fire_cd = enemy_fire_ms(k)
+                let bd = enemy_bullet_dmg_for(k, s.sector)
+                spawn_ebullet(mut s, EB_LASER, ne.x, ne.y, tx, ty, FIGHTER_BOLT_SPEED_PX_S, bd, FIGHTER_BOLT_LIFE_MS.to_u16())
+                emit(mut s, EV_ENEMY_SHOT, EB_LASER, 0, ne.x, ne.y, 0)
+            }
+        }
+        2 => {
+            ne.fire_cd = sat_sub_u32(ne.fire_cd, TICK_MS)
+            if ne.fire_cd == 0 {
+                ne.fire_cd = enemy_fire_ms(k)
+                let bd = enemy_bullet_dmg_for(k, s.sector)
+                for q in 0..8u32 {
+                    let ang = q * 45u32
+                    let (rdx, rdy) = match ang {
+                        0 => (1024i32, 0i32),
+                        45 => (724i32, 724i32),
+                        90 => (0i32, 1024i32),
+                        135 => (-724i32, 724i32),
+                        180 => (-1024i32, 0i32),
+                        225 => (-724i32, -724i32),
+                        270 => (0i32, -1024i32),
+                        _ => (724i32, -724i32),
+                    }
+                    spawn_ebullet(mut s, EB_RADIAL, ne.x, ne.y, rdx, rdy, CRUISER_ORB_SPEED_PX_S, bd, CRUISER_ORB_LIFE_MS.to_u16())
+                }
+                emit(mut s, EV_ENEMY_SHOT, EB_RADIAL, 0, ne.x, ne.y, 0)
+            }
+        }
+        3 => {
+            let phase2 = ne.hp * 2 < ne.max_hp
+            // 5-way aimed spread.
+            ne.fire_cd = sat_sub_u32(ne.fire_cd, TICK_MS)
+            if ne.fire_cd == 0 {
+                ne.fire_cd = if phase2 { enemy_fire_ms(k) * BOSS_PHASE2_PCT / 100 } else { enemy_fire_ms(k) }
+                let bd = enemy_bullet_dmg_for(k, s.sector)
+                let (a1x, a1y) = rot_q10(tx, ty, COS20, -SIN20)
+                let (a2x, a2y) = rot_q10(tx, ty, COS10, -SIN10)
+                let (a4x, a4y) = rot_q10(tx, ty, COS10, SIN10)
+                let (a5x, a5y) = rot_q10(tx, ty, COS20, SIN20)
+                spawn_ebullet(mut s, EB_LASER, ne.x, ne.y, a1x, a1y, BOSS_SPREAD_SPEED_PX_S, bd, BOSS_SPREAD_LIFE_MS.to_u16())
+                spawn_ebullet(mut s, EB_LASER, ne.x, ne.y, a2x, a2y, BOSS_SPREAD_SPEED_PX_S, bd, BOSS_SPREAD_LIFE_MS.to_u16())
+                spawn_ebullet(mut s, EB_LASER, ne.x, ne.y, tx, ty, BOSS_SPREAD_SPEED_PX_S, bd, BOSS_SPREAD_LIFE_MS.to_u16())
+                spawn_ebullet(mut s, EB_LASER, ne.x, ne.y, a4x, a4y, BOSS_SPREAD_SPEED_PX_S, bd, BOSS_SPREAD_LIFE_MS.to_u16())
+                spawn_ebullet(mut s, EB_LASER, ne.x, ne.y, a5x, a5y, BOSS_SPREAD_SPEED_PX_S, bd, BOSS_SPREAD_LIFE_MS.to_u16())
+                emit(mut s, EV_ENEMY_SHOT, EB_LASER, 0, ne.x, ne.y, 0)
+            }
+            // Radial orbs: 12 (16 in phase 2).
+            ne.fire_cd2 = sat_sub_u32(ne.fire_cd2, TICK_MS)
+            if ne.fire_cd2 == 0 {
+                ne.fire_cd2 = if phase2 { BOSS_RADIAL_MS * BOSS_PHASE2_PCT / 100 } else { BOSS_RADIAL_MS }
+                let bd = enemy_bullet_dmg_for(k, s.sector)
+                let n = if phase2 { 16u32 } else { 12u32 }
+                let (rc, rs) = if phase2 { (COS22, SIN22) } else { (COS30, SIN30) }
+                let rx: i32 = 1024
+                let ry: i32 = 0
+                for _q in 0..n {
+                    spawn_ebullet(mut s, EB_ORB, ne.x, ne.y, rx, ry, BOSS_ORB_SPEED_PX_S, bd, BOSS_ORB_LIFE_MS.to_u16())
+                    let (nx, ny) = rot_q10(rx, ry, rc, rs)
+                    rx = nx
+                    ry = ny
+                }
+                emit(mut s, EV_ENEMY_SHOT, EB_ORB, 0, ne.x, ne.y, 0)
+            }
+            // 2 homing missiles.
+            ne.fire_cd3 = sat_sub_u32(ne.fire_cd3, TICK_MS)
+            if ne.fire_cd3 == 0 {
+                ne.fire_cd3 = if phase2 { BOSS_MISSILES_MS * BOSS_PHASE2_PCT / 100 } else { BOSS_MISSILES_MS }
+                let md = (BOSS_MISSILE_DMG.to_i64() * sdmg.to_i64() / 100).to_i32()
+                let (m1x, m1y) = rot_q10(tx, ty, COS10, -SIN10)
+                let (m2x, m2y) = rot_q10(tx, ty, COS10, SIN10)
+                spawn_ebullet(mut s, EB_MISSILE, ne.x, ne.y, m1x, m1y, BOSS_MISSILE_SPEED_PX_S, md, BOSS_MISSILE_LIFE_MS.to_u16())
+                spawn_ebullet(mut s, EB_MISSILE, ne.x, ne.y, m2x, m2y, BOSS_MISSILE_SPEED_PX_S, md, BOSS_MISSILE_LIFE_MS.to_u16())
+                emit(mut s, EV_ENEMY_SHOT, EB_MISSILE, 0, ne.x, ne.y, 0)
+            }
+        }
+        _ => {}
+    }
+    s.enemies[idx] = ne
+    // Contact damage.
+    let rr = (enemy_radius_px(k) * SUB + PLAYER_RADIUS).to_i64()
+    if dist2(ne.x, ne.y, s.px, s.py) <= rr * rr {
+        let cd = enemy_contact_for(k, s.sector)
+        damage_player(mut s, cd)
+    }
+}
+
+priv fn enemy_separation(mut s: State) {
+    for i in 0..MAX_ENEMIES {
+        let i64 = i.to_u64()
+        if s.enemies[i64].alive != 0 {
+            let ri = enemy_radius_px(s.enemies[i64].kind.to_u32()) * SUB
+            let j: u32 = i + 1
+            while j < MAX_ENEMIES {
+                let j64 = j.to_u64()
+                if s.enemies[j64].alive != 0 {
+                    let rj = enemy_radius_px(s.enemies[j64].kind.to_u32()) * SUB
+                    let dx = (s.enemies[j64].x - s.enemies[i64].x).to_i64()
+                    let dy = (s.enemies[j64].y - s.enemies[i64].y).to_i64()
+                    let min_d = (ri + rj).to_i64()
+                    let d2 = dx * dx + dy * dy
+                    if d2 < min_d * min_d {
+                        let dist = isqrt_u64(d2.to_u64()).to_i64()
+                        let (nx, ny) = if dist > 0 { norm_q10(dx, dy) } else { (1024i32, 0i32) }
+                        let push = ((min_d - dist) / 2).to_i32()
+                        let ox = (nx.to_i64() * push.to_i64() / 1024).to_i32()
+                        let oy = (ny.to_i64() * push.to_i64() / 1024).to_i32()
+                        s.enemies[i64].x -= ox
+                        s.enemies[i64].y -= oy
+                        s.enemies[j64].x += ox
+                        s.enemies[j64].y += oy
+                    }
+                }
+                j += 1
+            }
+        }
+    }
+}
+
+priv fn enemies_update(mut s: State) {
+    for i in 0..MAX_ENEMIES {
+        update_enemy(mut s, i)
+        if s.mode != MODE_RUN { return }
+    }
+    enemy_separation(mut s)
+    for i in 0..MAX_ENEMIES {
+        let idx = i.to_u64()
+        if s.enemies[idx].alive != 0 {
+            let r = enemy_radius_px(s.enemies[idx].kind.to_u32()) * SUB
+            s.enemies[idx].x = clamp_i32(s.enemies[idx].x, r, WORLD_W - r)
+            s.enemies[idx].y = clamp_i32(s.enemies[idx].y, r, WORLD_H - r)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The 16 ms tick
+// ---------------------------------------------------------------------------
+
+pub fn tick(mut s: State, input: u32) {
+    if s.mode != MODE_RUN { return }
+    s.run_time_ms += TICK_MS.to_u64()
+    if !boss_is_active(s) {
+        let wave = sector_wave_ms(s.sector)
+        let t = s.sector_time_ms + TICK_MS.to_u64()
+        s.sector_time_ms = if t > wave { wave } else { t }
+    }
+    // Player timers.
+    s.dash_cd_ms = sat_sub_u32(s.dash_cd_ms, TICK_MS)
+    s.invuln_ms = sat_sub_u32(s.invuln_ms, TICK_MS)
+    s.fire_cd_ms = sat_sub_u32(s.fire_cd_ms, TICK_MS)
+    s.missile_cd_ms = sat_sub_u32(s.missile_cd_ms, TICK_MS)
+    if s.since_damage_ms < SHIELD_DELAY_MS { s.since_damage_ms += TICK_MS }
+    shield_regen(mut s)
+
+    player_move(mut s, input)
+    if s.fire_cd_ms == 0 { player_fire(mut s) }
+    if upgrade_rank(s, UP_MISSILE) > 0 && s.missile_cd_ms == 0 { launch_missiles(mut s) }
+
+    missiles_update(mut s)
+    if s.mode != MODE_RUN { return }
+    spawn_director(mut s)
+    enemies_update(mut s)
+    if s.mode != MODE_RUN { return }
+    pbullets_update(mut s)
+    if s.mode != MODE_RUN { return }
+    ebullets_update(mut s)
+    if s.mode != MODE_RUN { return }
+    orbs_update(mut s)
+    s.dash_charges = if s.dash_cd_ms == 0 { 1 } else { 0 }
+}

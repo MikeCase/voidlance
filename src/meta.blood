@@ -1,0 +1,103 @@
+namespace voidlance
+
+// ---------------------------------------------------------------------------
+// Meta progression: credits, purchases, ships, banking of finished runs.
+// ---------------------------------------------------------------------------
+
+/// adds the Scavenger-scaled value of `raw` credits to this run's earnings.
+pub fn credit_add(mut s: State, raw: u32) -> u32 {
+    if raw == 0 { return 0 }
+    let scaled = ((raw.to_u64() * credit_pct(s).to_u64()) / 100).to_u32()
+    let gain = if scaled < 1 { 1 } else { scaled }
+    s.credits_earned += gain
+    gain
+}
+
+/// True when meta upgrade `id` is known, not maxed and affordable.
+pub fn can_buy_meta(s: State, id: u32) -> bool {
+    if id >= META_UPGRADE_COUNT { return false }
+    let r = meta_rank(s, id)
+    if r >= meta_max_rank(id) { return false }
+    s.meta_credits >= meta_cost(id, r).to_u64()
+}
+
+/// CMD_BUY_META: spends credits on the next rank of meta upgrade `id`.
+pub fn purchase_meta(mut s: State, id: u32) -> bool {
+    if !can_buy_meta(s, id) { return false }
+    let r = meta_rank(s, id)
+    let cost = meta_cost(id, r)
+    s.meta_credits -= cost.to_u64()
+    let nr = r + 1
+    let shift = id * 4
+    let mask = 0xFu32 << shift
+    s.meta_ranks = (s.meta_ranks & ~mask) | (nr << shift)
+    emit(mut s, EV_BUY_META, id.to_u8(), clamp_i16(nr.to_i32()).to_u16(), s.px, s.py, cost)
+    true
+}
+
+/// CMD_SELECT_SHIP: selects an unlocked ship, or buys it when locked and
+/// affordable. Emits SHIP_SELECT on change.
+pub fn select_ship(mut s: State, id: u32) -> bool {
+    if id >= SHIP_COUNT { return false }
+    if !ship_is_unlocked(s, id) {
+        let cost = ship_unlock_cost(id)
+        if s.meta_credits < cost.to_u64() { return false }
+        s.meta_credits -= cost.to_u64()
+        s.ships_unlocked |= 1u32 << id
+    } else if s.ship_selected == id {
+        return false
+    }
+    s.ship_selected = id
+    emit(mut s, EV_SHIP_SELECT, id.to_u8(), 0, 0, 0, 0)
+    true
+}
+
+/// Applies the meta hull / shield bonuses to a freshly initialised run
+/// player (called by start_run after the ship stats are loaded).
+pub fn apply_meta_start(mut s: State) {
+    let frame = meta_rank(s, MU_FRAME).to_i32()
+    let matrix = meta_rank(s, MU_SHIELD).to_i32()
+    s.hull_max = ship_hull(s.ship_class) + 10 * frame
+    if s.hull_max < 1 { s.hull_max = 1 }
+    s.shield_max = ship_shield(s.ship_class) + 8 * matrix
+    if s.shield_max < 0 { s.shield_max = 0 }
+    s.hull = s.hull_max
+    s.shield = s.shield_max
+}
+
+/// Banks the finished run into the meta record. Pays `credits_earned` once,
+/// updates runs/wins/best_sector/best_time_ms/total_kills/lifetime_credits
+/// and fills the last-run summary. Returns the banked credit amount.
+pub fn bank_run(mut s: State, victory: bool) -> u32 {
+    let banked = s.credits_earned
+    s.meta_credits += banked.to_u64()
+    s.lifetime_credits += banked.to_u64()
+    s.runs += 1
+    if victory {
+        s.wins += 1
+        if s.best_time_ms == 0 || s.run_time_ms < s.best_time_ms {
+            s.best_time_ms = s.run_time_ms
+        }
+    }
+    if s.sector > s.best_sector { s.best_sector = s.sector }
+    s.total_kills += s.kills.to_u64()
+    s.last_kills = s.kills
+    s.last_sector = s.sector
+    s.last_credits = banked
+    s.last_victory = if victory { 1u32 } else { 0u32 }
+    s.last_time_ms = s.run_time_ms
+    s.last_level = s.level
+    s.last_bosses = s.bosses_killed
+    banked
+}
+
+/// True when every stored meta rank nibble is within its max and the unused
+/// top nibble (bits 28..31) is zero.
+pub fn meta_ranks_valid(ranks: u32) -> bool {
+    if (ranks >> 28) != 0 { return false }
+    for id in 0..META_UPGRADE_COUNT {
+        let r = (ranks >> (id * 4)) & 0xF
+        if r > meta_max_rank(id) { return false }
+    }
+    true
+}

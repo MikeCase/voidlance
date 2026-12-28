@@ -1,0 +1,788 @@
+{
+  "generated": "2026-12-28T01:24:01Z",
+  "counts": {
+    "ships": 40,
+    "lasers": 66,
+    "stars": 1,
+    "missiles": 11,
+    "misc": 3,
+    "files": 122
+  },
+  "ships": {
+    "ship_big_gun": {
+      "w": 32,
+      "h": 60,
+      "file": "ship_big_gun.png"
+    },
+    "ship_big_gun_destroyed": {
+      "w": 32,
+      "h": 60,
+      "file": "ship_big_gun_destroyed.png"
+    },
+    "ship_big_gun_dual": {
+      "w": 32,
+      "h": 66,
+      "file": "ship_big_gun_dual.png"
+    },
+    "ship_big_gun_dual_destroyed": {
+      "w": 32,
+      "h": 66,
+      "file": "ship_big_gun_dual_destroyed.png"
+    },
+    "ship_big_gun_dual_hit": {
+      "w": 32,
+      "h": 66,
+      "file": "ship_big_gun_dual_hit.png"
+    },
+    "ship_big_gun_hit": {
+      "w": 32,
+      "h": 60,
+      "file": "ship_big_gun_hit.png"
+    },
+    "ship_gun_base": {
+      "w": 24,
+      "h": 24,
+      "file": "ship_gun_base.png"
+    },
+    "ship_gun_base_big": {
+      "w": 28,
+      "h": 28,
+      "file": "ship_gun_base_big.png"
+    },
+    "ship_gun_base_big_destroyed": {
+      "w": 28,
+      "h": 28,
+      "file": "ship_gun_base_big_destroyed.png"
+    },
+    "ship_gun_base_dark": {
+      "w": 24,
+      "h": 24,
+      "file": "ship_gun_base_dark.png"
+    },
+    "ship_gun_base_dark_destroyed": {
+      "w": 24,
+      "h": 24,
+      "file": "ship_gun_base_dark_destroyed.png"
+    },
+    "ship_gun_base_destroyed": {
+      "w": 24,
+      "h": 24,
+      "file": "ship_gun_base_destroyed.png"
+    },
+    "ship_gun_dual_gray": {
+      "w": 34,
+      "h": 56,
+      "file": "ship_gun_dual_gray.png"
+    },
+    "ship_gun_dual_gray_destroyed": {
+      "w": 34,
+      "h": 56,
+      "file": "ship_gun_dual_gray_destroyed.png"
+    },
+    "ship_gun_dual_gray_hit": {
+      "w": 34,
+      "h": 56,
+      "file": "ship_gun_dual_gray_hit.png"
+    },
+    "ship_gun_dual_green": {
+      "w": 32,
+      "h": 40,
+      "file": "ship_gun_dual_green.png"
+    },
+    "ship_gun_dual_green_destroyed": {
+      "w": 32,
+      "h": 40,
+      "file": "ship_gun_dual_green_destroyed.png"
+    },
+    "ship_gun_dual_green_hit": {
+      "w": 32,
+      "h": 40,
+      "file": "ship_gun_dual_green_hit.png"
+    },
+    "ship_gun_gray": {
+      "w": 16,
+      "h": 40,
+      "file": "ship_gun_gray.png"
+    },
+    "ship_gun_gray_destroyed": {
+      "w": 16,
+      "h": 40,
+      "file": "ship_gun_gray_destroyed.png"
+    },
+    "ship_gun_gray_hit": {
+      "w": 16,
+      "h": 40,
+      "file": "ship_gun_gray_hit.png"
+    },
+    "ship_gun_green": {
+      "w": 16,
+      "h": 46,
+      "file": "ship_gun_green.png"
+    },
+    "ship_gun_green_destroyed": {
+      "w": 16,
+      "h": 46,
+      "file": "ship_gun_green_destroyed.png"
+    },
+    "ship_gun_green_hit": {
+      "w": 16,
+      "h": 46,
+      "file": "ship_gun_green_hit.png"
+    },
+    "ship_gun_huge": {
+      "w": 32,
+      "h": 76,
+      "file": "ship_gun_huge.png"
+    },
+    "ship_gun_huge_destroyed": {
+      "w": 32,
+      "h": 76,
+      "file": "ship_gun_huge_destroyed.png"
+    },
+    "ship_gun_huge_hit": {
+      "w": 32,
+      "h": 76,
+      "file": "ship_gun_huge_hit.png"
+    },
+    "ship_gun_red": {
+      "w": 16,
+      "h": 49,
+      "file": "ship_gun_red.png"
+    },
+    "ship_gun_red_destroyed": {
+      "w": 16,
+      "h": 49,
+      "file": "ship_gun_red_destroyed.png"
+    },
+    "ship_gun_red_hit": {
+      "w": 16,
+      "h": 49,
+      "file": "ship_gun_red_hit.png"
+    },
+    "ship_large_body": {
+      "w": 122,
+      "h": 368,
+      "file": "ship_large_body.png"
+    },
+    "ship_large_body_destroyed": {
+      "w": 122,
+      "h": 368,
+      "file": "ship_large_body_destroyed.png"
+    },
+    "ship_medium_body": {
+      "w": 62,
+      "h": 179,
+      "file": "ship_medium_body.png"
+    },
+    "ship_medium_body_b": {
+      "w": 62,
+      "h": 179,
+      "file": "ship_medium_body_b.png"
+    },
+    "ship_medium_body_b_destroyed": {
+      "w": 62,
+      "h": 179,
+      "file": "ship_medium_body_b_destroyed.png"
+    },
+    "ship_medium_body_destroyed": {
+      "w": 62,
+      "h": 179,
+      "file": "ship_medium_body_destroyed.png"
+    },
+    "ship_small_b_body": {
+      "w": 54,
+      "h": 105,
+      "file": "ship_small_b_body.png"
+    },
+    "ship_small_body": {
+      "w": 54,
+      "h": 105,
+      "file": "ship_small_body.png"
+    },
+    "ship_small_body_b_destroyed": {
+      "w": 54,
+      "h": 105,
+      "file": "ship_small_body_b_destroyed.png"
+    },
+    "ship_small_body_destroyed": {
+      "w": 54,
+      "h": 105,
+      "file": "ship_small_body_destroyed.png"
+    }
+  },
+  "lasers": [
+    {
+      "name": "laser_01",
+      "file": "laser_01.png",
+      "w": 126,
+      "h": 121
+    },
+    {
+      "name": "laser_02",
+      "file": "laser_02.png",
+      "w": 127,
+      "h": 123
+    },
+    {
+      "name": "laser_03",
+      "file": "laser_03.png",
+      "w": 126,
+      "h": 123
+    },
+    {
+      "name": "laser_04",
+      "file": "laser_04.png",
+      "w": 127,
+      "h": 123
+    },
+    {
+      "name": "laser_05",
+      "file": "laser_05.png",
+      "w": 141,
+      "h": 129
+    },
+    {
+      "name": "laser_06",
+      "file": "laser_06.png",
+      "w": 127,
+      "h": 123
+    },
+    {
+      "name": "laser_07",
+      "file": "laser_07.png",
+      "w": 123,
+      "h": 119
+    },
+    {
+      "name": "laser_08",
+      "file": "laser_08.png",
+      "w": 122,
+      "h": 119
+    },
+    {
+      "name": "laser_09",
+      "file": "laser_09.png",
+      "w": 123,
+      "h": 119
+    },
+    {
+      "name": "laser_10",
+      "file": "laser_10.png",
+      "w": 119,
+      "h": 115
+    },
+    {
+      "name": "laser_11",
+      "file": "laser_11.png",
+      "w": 249,
+      "h": 144
+    },
+    {
+      "name": "laser_12",
+      "file": "laser_12.png",
+      "w": 259,
+      "h": 146
+    },
+    {
+      "name": "laser_13",
+      "file": "laser_13.png",
+      "w": 251,
+      "h": 144
+    },
+    {
+      "name": "laser_14",
+      "file": "laser_14.png",
+      "w": 251,
+      "h": 144
+    },
+    {
+      "name": "laser_15",
+      "file": "laser_15.png",
+      "w": 243,
+      "h": 140
+    },
+    {
+      "name": "laser_16",
+      "file": "laser_16.png",
+      "w": 245,
+      "h": 141
+    },
+    {
+      "name": "laser_17",
+      "file": "laser_17.png",
+      "w": 242,
+      "h": 138
+    },
+    {
+      "name": "laser_18",
+      "file": "laser_18.png",
+      "w": 240,
+      "h": 138
+    },
+    {
+      "name": "laser_19",
+      "file": "laser_19.png",
+      "w": 246,
+      "h": 142
+    },
+    {
+      "name": "laser_20",
+      "file": "laser_20.png",
+      "w": 237,
+      "h": 136
+    },
+    {
+      "name": "laser_21",
+      "file": "laser_21.png",
+      "w": 210,
+      "h": 92
+    },
+    {
+      "name": "laser_22",
+      "file": "laser_22.png",
+      "w": 211,
+      "h": 92
+    },
+    {
+      "name": "laser_23",
+      "file": "laser_23.png",
+      "w": 212,
+      "h": 92
+    },
+    {
+      "name": "laser_24",
+      "file": "laser_24.png",
+      "w": 211,
+      "h": 92
+    },
+    {
+      "name": "laser_25",
+      "file": "laser_25.png",
+      "w": 210,
+      "h": 90
+    },
+    {
+      "name": "laser_26",
+      "file": "laser_26.png",
+      "w": 210,
+      "h": 91
+    },
+    {
+      "name": "laser_27",
+      "file": "laser_27.png",
+      "w": 209,
+      "h": 90
+    },
+    {
+      "name": "laser_28",
+      "file": "laser_28.png",
+      "w": 210,
+      "h": 92
+    },
+    {
+      "name": "laser_29",
+      "file": "laser_29.png",
+      "w": 208,
+      "h": 89
+    },
+    {
+      "name": "laser_30",
+      "file": "laser_30.png",
+      "w": 317,
+      "h": 239
+    },
+    {
+      "name": "laser_31",
+      "file": "laser_31.png",
+      "w": 321,
+      "h": 241
+    },
+    {
+      "name": "laser_32",
+      "file": "laser_32.png",
+      "w": 323,
+      "h": 242
+    },
+    {
+      "name": "laser_33",
+      "file": "laser_33.png",
+      "w": 325,
+      "h": 238
+    },
+    {
+      "name": "laser_34",
+      "file": "laser_34.png",
+      "w": 283,
+      "h": 212
+    },
+    {
+      "name": "laser_35",
+      "file": "laser_35.png",
+      "w": 283,
+      "h": 220
+    },
+    {
+      "name": "laser_36",
+      "file": "laser_36.png",
+      "w": 273,
+      "h": 217
+    },
+    {
+      "name": "laser_37",
+      "file": "laser_37.png",
+      "w": 288,
+      "h": 223
+    },
+    {
+      "name": "laser_38",
+      "file": "laser_38.png",
+      "w": 266,
+      "h": 199
+    },
+    {
+      "name": "laser_39",
+      "file": "laser_39.png",
+      "w": 256,
+      "h": 156
+    },
+    {
+      "name": "laser_40",
+      "file": "laser_40.png",
+      "w": 263,
+      "h": 158
+    },
+    {
+      "name": "laser_41",
+      "file": "laser_41.png",
+      "w": 257,
+      "h": 156
+    },
+    {
+      "name": "laser_42",
+      "file": "laser_42.png",
+      "w": 258,
+      "h": 158
+    },
+    {
+      "name": "laser_43",
+      "file": "laser_43.png",
+      "w": 249,
+      "h": 150
+    },
+    {
+      "name": "laser_44",
+      "file": "laser_44.png",
+      "w": 251,
+      "h": 152
+    },
+    {
+      "name": "laser_45",
+      "file": "laser_45.png",
+      "w": 248,
+      "h": 150
+    },
+    {
+      "name": "laser_46",
+      "file": "laser_46.png",
+      "w": 253,
+      "h": 154
+    },
+    {
+      "name": "laser_47",
+      "file": "laser_47.png",
+      "w": 243,
+      "h": 146
+    },
+    {
+      "name": "laser_48",
+      "file": "laser_48.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_49",
+      "file": "laser_49.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_50",
+      "file": "laser_50.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_51",
+      "file": "laser_51.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_52",
+      "file": "laser_52.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_53",
+      "file": "laser_53.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_54",
+      "file": "laser_54.png",
+      "w": 231,
+      "h": 132
+    },
+    {
+      "name": "laser_55",
+      "file": "laser_55.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_56",
+      "file": "laser_56.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_57",
+      "file": "laser_57.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_58",
+      "file": "laser_58.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_59",
+      "file": "laser_59.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_60",
+      "file": "laser_60.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_61",
+      "file": "laser_61.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_62",
+      "file": "laser_62.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_63",
+      "file": "laser_63.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_64",
+      "file": "laser_64.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_65",
+      "file": "laser_65.png",
+      "w": 233,
+      "h": 134
+    },
+    {
+      "name": "laser_66",
+      "file": "laser_66.png",
+      "w": 233,
+      "h": 134
+    }
+  ],
+  "stars": {
+    "file": "stars_bg.png",
+    "w": 2500,
+    "h": 1767,
+    "source": "Stars/StarsColored/GameStarsColored.png",
+    "source_w": 5000,
+    "source_h": 3533,
+    "source_bytes": 448387
+  },
+  "missiles": [
+    {
+      "file": "missile_green_01.png",
+      "name": "missile_green_01",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/green/01_misile_1_green.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_green_02.png",
+      "name": "missile_green_02",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/green/02_misile_1_green.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_green_03.png",
+      "name": "missile_green_03",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/green/03_misile_1_green.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_red_01.png",
+      "name": "missile_red_01",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/red_white/01_misile_1_red_white.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_red_02.png",
+      "name": "missile_red_02",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/red_white/02_misile_1_red_white.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_red_03.png",
+      "name": "missile_red_03",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/red_white/03_misile_1_red_white.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_yellow_01.png",
+      "name": "missile_yellow_01",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/yellow_white/01_misile_1_yellow_white.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_yellow_02.png",
+      "name": "missile_yellow_02",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/yellow_white/02_misile_1_yellow_white.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_yellow_03.png",
+      "name": "missile_yellow_03",
+      "w": 96,
+      "h": 33,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/yellow_white/03_misile_1_yellow_white.png",
+      "crop": [
+        0,
+        18,
+        602,
+        222
+      ]
+    },
+    {
+      "file": "missile_green_icon.png",
+      "name": "missile_green_icon",
+      "w": 96,
+      "h": 47,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/misile_icon_green.png"
+    },
+    {
+      "file": "missile_red_icon.png",
+      "name": "missile_red_icon",
+      "w": 96,
+      "h": 47,
+      "source": "Mega projectile pack/pngs/misiles/misile_one/misile_icon_red_white.png"
+    }
+  ],
+  "misc": [
+    {
+      "file": "shootzy_sprite.png",
+      "name": "shootzy_sprite",
+      "w": 32,
+      "h": 32,
+      "source": "shootzy/Sprite-0001.png"
+    },
+    {
+      "file": "shootzy_bullet.png",
+      "name": "shootzy_bullet",
+      "w": 32,
+      "h": 32,
+      "source": "shootzy/bullet01.png"
+    },
+    {
+      "file": "shootzy_weapon.png",
+      "name": "shootzy_weapon",
+      "w": 32,
+      "h": 32,
+      "source": "shootzy/weapon01.png"
+    }
+  ],
+  "sources": [
+    "shipz/images/ship_*.png",
+    "shipz/images/sprites/ship_*.png",
+    "sprites_-_lasers_bullets_1_66v2.5/Laser Sprites/*.png",
+    "Stars/StarsColored/GameStarsColored.png",
+    "Mega projectile pack/pngs/misiles/misile_one/{green,red_white,yellow_white}/0{1,2,3}_misile_1_*.png",
+    "Mega projectile pack/pngs/misiles/misile_one/misile_icon_green.png",
+    "Mega projectile pack/pngs/misiles/misile_one/misile_icon_red_white.png",
+    "shootzy/Sprite-0001.png",
+    "shootzy/bullet01.png",
+    "shootzy/weapon01.png"
+  ]
+}

@@ -1,0 +1,682 @@
+# VoidLance — UI contract (Lane C → Lane D wiring)
+
+Everything in this file is what `web/game.js` (Lane D) needs to drive the shell
+built by Lane C: `index.html`, `style.css`, `content.js`, `scene.js`, `fonts/`.
+Nothing here touches the wasm ABI — see `web/README.md` for that.
+
+---
+
+## 1. Aesthetic statement
+
+**Cold vacuum, hot contact.** The arena is near-black space (`#020609`–`#051016`,
+procedural stars + a teal nebula wash). Every piece of UI is a steel instrument
+panel: dark translucent plate, hairline cyan line (`rgba(126,222,232,.2)`),
+clipped corners, tabular pixel numerals.
+
+- **One friendly accent:** cyan/teal `#3ef0e0` (hi `#b9fff8`, lo `#12949a`).
+  Player ship, friendly bars, highlights, level-up cards.
+- **One hostile accent:** ember `#ff5a33` (hi `#ffb066`). Enemy tint, boss bar,
+  damage vignette, death summary, low-hull warnings.
+- **One resource accent:** gold `#ffcf5c`. Credits, XP, reroll count.
+- **Type:** Elv Pixels only — ElvPx10 for labels/small caps, ElvPx12 for names and
+  body lines, ElvPx14 for numerals. Set only at whole multiples of the design
+  size (10/20/30/40/60/70, 12/24, 14/28). Uppercase always. The fonts' caps are
+  taller than 1em, so `style.css` gives every stacked line its own line box
+  (1.35 / 1.4 / 1.15) — **do not add `line-height: 1` to new text**.
+  Elv Pixels has no arrows, triangles or geometric glyphs: stick to ASCII plus
+  `· × — – − … •`. (`→`, `▶`, `◈` render as tofu.)
+- **Motion:** restrained. One staggered reveal on the title, card lift on
+  hover, a blinking low-hull label, canvas flashes/shake in the arena.
+  No looping decorative animation in the DOM.
+- **Not present, on purpose:** no emoji, no gradient-purple, no rounded cards
+  with a coloured left stripe, no external fonts/images/requests.
+
+Design review stills (synthetic data, rendered from a throwaway stub — not the
+live game): `web/screenshots/ui-title-progress.png`, `ui-combat.png`,
+`ui-boss.png`, `ui-levelup.png`, `ui-pause.png`, `ui-dead.png`, `ui-victory.png`.
+
+---
+
+## 2. Files and load order
+
+```
+web/
+  index.html        shell + all overlays (static defaults = a fresh save)
+  style.css         all layout, states, marks
+  content.js        window.VL_CONTENT  — every player-facing string + builders
+  scene.js          window.VoidLanceScene — canvas renderer
+  fonts/            elv-pixels-10/12/14.ttf + licence
+  UI-CONTRACT.md    this file
+  assets/           Lane B kit (ships/, lasers/, missiles/ — see §6.4)
+  wasm_adapter.js   Lane D
+  audio.js          Lane D
+  game.js           Lane D
+```
+
+`index.html` already loads, in this order: `content.js`, `scene.js`,
+`wasm_adapter.js`, `audio.js`, `game.js` (all at the end of `<body>`). The last
+three 404 until Lane D lands; that is expected.
+
+`?dev=title|combat|levelup|boss|dead|victory` is parsed by `game.js` and mapped
+to `adapter.devScenario(name)` — nothing in Lane C reads the query string.
+
+---
+
+## 3. Mode model, and how overlays are shown/hidden
+
+Two independent switches, both driven by `game.js`:
+
+| Switch | Where | Effect |
+|---|---|---|
+| `data-mode` attribute | `#stage` (`"0"`..`"4"`) | CSS hides `#hud` when `data-mode="0"` (title). Set it every time `state.mode` changes (and once at boot: `stage.dataset.mode = String(state.mode)`). |
+| `hidden` attribute on each overlay | `#title-screen`, `#levelup-screen`, `#pause-screen`, `#summary-screen` | Shows/hides that overlay. **Use `el.hidden = true/false`.** The static HTML marks the closed overlays with the `hidden` attribute only. CSS also defines `.hidden { display:none !important }` as an alternative for nodes you create, but never put both on the same element: clearing the attribute does not clear a class. |
+
+Overlay visibility by state (what `game.js` should apply):
+
+| Situation | `data-mode` | `#title-screen` | `#levelup-screen` | `#pause-screen` | `#summary-screen` |
+|---|---|---|---|---|---|
+| mode 0 (title) | `0` | shown | hidden | hidden | hidden |
+| mode 1 (run) | `1` | hidden | hidden | hidden (shown only if paused) | hidden |
+| mode 2 (level up) | `2` | hidden | shown | hidden | hidden |
+| mode 3 (dead) | `3` | hidden | hidden | hidden | shown, class `dead` |
+| mode 4 (victory) | `4` | hidden | hidden | hidden | shown, class `victory` |
+| paused during mode 1 | keep `1` | hidden | hidden | **shown** | hidden |
+| paused during mode 2 (optional) | keep `2` | hidden | keep shown, or hide while paused | **shown** if you pause in level-up | hidden |
+
+Notes:
+- Pause is **page-owned**: `state.mode` stays `1` (or `2`) while paused. While
+  paused, keep calling `scene.draw(frame, 0)` (dt 0 freezes particles and
+  shake decay; ambient shimmer still moves) and stop advancing the sim clock.
+  `P` (or `Esc`) toggles pause in mode 1/2; `Esc` while paused resumes.
+- `#sound-toggle` is always visible (z-index above overlays), so mute works in
+  every mode.
+- The title overlay's left column is transparent on purpose: the canvas draws
+  the ambient attract scene (two friendly ships and a hostile fighter trading
+  lazy fire) behind it. In mode 0 pass whatever you have for `entities` (empty
+  list is fine) and `events` (empty).
+
+---
+
+## 4. DOM reference
+
+Every id below exists in `index.html` with that exact spelling (171 ids).
+"Set" = what `game.js` writes; classes toggled are marked `«class»`.
+
+### 4.1 Stage
+
+| Id | Element | Notes |
+|---|---|---|
+| `viewport` | `div` | Fixed full-window flex box, dark radial letterbox background. `game.js` adds `compact` when `innerWidth < 760`. |
+| `stage` | `div` | 1280×720, scaled by `game.js` `fit()` (§10). Carries `data-mode`. |
+| `game-canvas` | `canvas` | `<canvas id="game-canvas" width="1280" height="720">`. `scene.mount()` owns the backing-store size (DPR ≤ 2) — **never assign `canvas.width/height` in `game.js`**. |
+| `lens` | `div` | Decorative scanlines + vignette, above canvas, below UI. No JS. |
+| `mobile-note` | `aside` | Compact-only dock plate shown **below** the stage (the "docked viewport" rail + desktop notice). Hidden by CSS everywhere except `#viewport.compact`; no JS ever touches it. See §8. |
+
+### 4.2 HUD (`#hud`, hidden by CSS while `data-mode="0"`)
+
+**`#hud-vitals`** `section.hud-cluster` `«low-hull»` `«no-shield»` `«dash-ready»`
+
+| Id | Text / value | When |
+|---|---|---|
+| `hull-fill` | `style.width = pct(player.hull / player.hullMax)` | every frame |
+| `hull-num` | `Math.round(player.hull)` | every frame |
+| `shield-fill` | `style.width = pct(player.shield / player.shieldMax)` | every frame |
+| `shield-num` | `Math.round(player.shield)` | every frame |
+| `dash-fill` | `style.width = pct(1 - player.dashCdMs / player.dashCdMaxMs)` (100 % when `dashCdMs <= 0`) | every frame |
+| `dash-state` | `VL_CONTENT.hud.dashReady` (`READY`) when `dashCdMs <= 0`, else `VL_CONTENT.hud.dashCooling(ms)` (`"1.4S"`) | every frame |
+
+Class toggles on `#hud-vitals`: `low-hull` when `hull / hullMax < 0.3` (ember
+bar + blinking label + ember frame), `no-shield` when `shield <= 0`,
+`dash-ready` when `dashCdMs <= 0`.
+Percent helper: `pct(frac)` = `Math.max(0, Math.min(100, frac*100)) + '%'`.
+
+**`#hud-sector`** `section.hud-cluster` `«boss»`
+
+| Id | Wave phase (`flags.bossActive == false`) | Boss phase (`flags.bossActive == true`) |
+|---|---|---|
+| `sector-label` | `VL_CONTENT.hud.sector(state.sector, 3)` → `SECTOR 1 / 3` | same |
+| `sector-phase` | `VL_CONTENT.hud.phaseWave` (`WAVE`) | `VL_CONTENT.hud.phaseBoss` (`BOSS`) |
+| `sector-timer` | `VL_CONTENT.fmt.clock(waveMs - state.sectorTimeMs)` — remaining wave time (`waveMs = constants.sectors[sector-1].waveMs`; the tuned build is 75000/85000/95000 ms — always read it from `constants`, the old contract defaults 60000/70000/80000 are now stale) | write `0:00` (the timer stays visible in the top row next to the `BOSS` chip) |
+| `wave-fill` | `style.width = pct(state.sectorTimeMs / waveMs)` (`.when-wave` bar) | hidden by CSS |
+| `boss-name` | (hidden) | `VL_CONTENT.bossName(state.sector)` → `ASH WARDEN`, `THE HOLLOW CHOIR`, `THE VOID TYRANT` |
+| `boss-pct` | (hidden) | `VL_CONTENT.hud.bossPct(state.boss.hp / state.boss.maxHp)` → `61%` |
+| `boss-fill` | (hidden) | `pct(state.boss.hp / state.boss.maxHp)` |
+
+Toggle **`#hud-sector.classList.toggle('boss', !!state.flags.bossActive)`** — CSS
+swaps the wave row (`.when-wave`) for the boss block (`.when-boss`) and turns
+the frame ember. Do not set `hidden` on the boss spans; the CSS handles both
+layouts.
+
+**`#hud-run`** `section.hud-cluster` `«no-rerolls»`
+
+| Id | Text | When |
+|---|---|---|
+| `stat-kills` | `VL_CONTENT.fmt.commas(state.kills)` | every frame |
+| `stat-credits` | `VL_CONTENT.fmt.commas(state.creditsEarned)` (gold) | every frame |
+| `stat-time` | `VL_CONTENT.fmt.clock(state.runTimeMs)` | every frame |
+| `level-num` | `VL_CONTENT.hud.level(state.level)` → `LV 4` | every frame / on change |
+| `xp-fill` | `style.width = pct(state.xp / state.xpNext)` | every frame |
+| `reroll-count` | `VL_CONTENT.hud.reroll(state.rerolls)` → `×1` | on change |
+
+Class toggle: `no-rerolls` on `#hud-run` when `state.rerolls <= 0` (dims the chip).
+
+**`#hud-keys`** `div.keys-strip` — static hint strip, no JS:
+`WASD MOVE · MOUSE AIM · SPACE DASH · P PAUSE · M MUTE`.
+
+### 4.3 Sound toggle (outside `#hud`, always visible)
+
+| Id / class | Notes |
+|---|---|
+| `sound-toggle` `button.sound-btn` `«muted»` | `aria-pressed` `"true"` when sound is on, `"false"` when muted; `aria-label` = `VL_CONTENT.sound.ariaOn` / `ariaOff`; toggle class `muted` on the button (collapses the equaliser bars and dims it). |
+| `snd-label` | `VL_CONTENT.sound.on` (`SOUND ON`) or `VL_CONTENT.sound.off` (`MUTED`). |
+| `.snd-bars`, `.kbd` | decorative, no JS. |
+
+Default in the HTML is sound **on**. Clicking calls your audio mute toggle; `M`
+does the same from anywhere.
+
+### 4.4 Title overlay — `#title-screen` `section.overlay`
+
+Left column (over the attract scene):
+
+| Id | Set |
+|---|---|
+| `title-kicker` | `VL_CONTENT.titleScreen.kicker` (default in HTML) |
+| `title-logo` | `h1` wrapper (`aria-label="VoidLance"`) holding the two logo spans; static |
+| `title-logo-top`, `title-logo-bottom` | `VOID` / `LANCE` (static) |
+| `title-tagline` | `VL_CONTENT.titleScreen.tagline` (contains `\n`; element is `white-space: pre-line`) |
+| `title-note` | `VL_CONTENT.titleScreen.note` (static) |
+| `meta-runs` | `VL_CONTENT.fmt.commas(state.meta.runs)` |
+| `meta-wins` | `VL_CONTENT.fmt.commas(state.meta.wins)` |
+| `meta-best-sector` | `VL_CONTENT.titleScreen.bestSector(state.meta.bestSector, 3)` → `2 / 3` or `—` |
+| `meta-best-time` | `VL_CONTENT.titleScreen.fastest(state.meta.bestTimeMs)` → `7:01` or `—` |
+| `btn-start` `button.btn.btn-primary.btn-xl` | click → `CMD_START` (3), `a` = ship to launch, `b` = fresh random u32 seed. Use `state.meta.shipSelected` (or your local pending selection, whichever you pass to `SELECT_SHIP`). `#btn-start-label` stays `START RUN`; the `.btn-sub` chip reads `ENTER`. |
+
+Right column:
+
+| Id | Set |
+|---|---|
+| `title-credits` | `VL_CONTENT.fmt.commas(state.meta.credits)` (gold chip, top-right) |
+
+Static containers (no JS): `#ship-picker`, `#ship-picker-title`, `#ship-cards`,
+`#meta-shop`, `#meta-shop-title`, `#meta-rows`.
+
+**Ship cards** — three `button.ship-card` elements inside `#ship-cards`:
+
+- `#ship-0` `[data-ship="0"]` Interceptor (default classes `ship-card is-selected`)
+- `#ship-1` `[data-ship="1"]` Juggernaut (default `ship-card is-locked`)
+- `#ship-2` `[data-ship="2"]` Phantom (default `ship-card is-locked`)
+
+Per card `N` (0..2):
+
+| Id | Set |
+|---|---|
+| `ship-N` classes | `is-selected` when `meta.shipSelected === N`; `is-locked` when `!meta.shipsUnlocked[N]`; `is-poor` when locked **and** `meta.credits < unlockCost` (ember state). `aria-pressed` `"true"` only when selected. |
+| `ship-N-name` | `VL_CONTENT.shipName(N)` |
+| `ship-N-role` | `VL_CONTENT.shipRole(N)` → `BALANCED` / `HEAVY` / `GLASS DART` |
+| `ship-N-hull` | `style.width = pct(ship.hull / 130)` (max hull across the three) |
+| `ship-N-hull-num` | `ship.hull` |
+| `ship-N-shield` | `style.width = pct(ship.shield / 60)` |
+| `ship-N-shield-num` | `ship.shield` |
+| `ship-N-speed` | `style.width = pct(ship.speedPct / 124)` |
+| `ship-N-speed-num` | `ship.speedPct + '%'` |
+| `ship-N-dmg` | `style.width = pct(ship.dmgPct / 120)` |
+| `ship-N-dmg-num` | `ship.dmgPct + '%'` |
+| `ship-N-btn` | label: selected → `VL_CONTENT.buttons.selected` (`SELECTED`); unlocked, not selected → `buttons.select` (`SELECT`); locked → `buttons.unlock(unlockCost)` (`UNLOCK 250`). |
+
+Ship table source: `constants.ships[i]` (`hull, shield, speedPct, dmgPct, firePct`)
+and `unlockCost ∈ {0, 250, 600}` (fallback if `constants` is not ready yet:
+`[{hull:80,shield:40,speedPct:100,dmgPct:100},{hull:130,shield:60,speedPct:86,dmgPct:120},{hull:65,shield:35,speedPct:124,dmgPct:100}]`).
+Card art is static HTML (`assets/ships/ship_*.png`); no JS needed.
+
+Card click → `CMD_SELECT_SHIP` (5), `a = N`. Per `web/README.md` that is also
+the unlock path: unlocked → selects; locked and `credits >= unlockCost` →
+deducts the cost, unlocks and selects; locked and too expensive → ignored. So
+send the command on every card click (the `is-poor` styling already tells the
+player why nothing happens), then re-read state. After clicking,
+`document.activeElement.blur()` so Space doesn't re-press the card.
+
+**Meta shop** — `#meta-shop` wraps a static title row (`#meta-shop-title`, `.panel-sub`,
+`.panel-rule` — no JS) and `#meta-rows`, which holds seven rows `#meta-row-0` …
+`#meta-row-6` (`[data-meta="N"]`), one per meta upgrade id 0..6. In the tables
+below `N` stands for 0..6 (cards and offers: 0..2) — every templated id
+(`ship-N-*`, `meta-N-*`, `btn-meta-N`, `meta-row-N`, `offer-N-*`) exists in
+`index.html` for each index:
+
+| Id | Set |
+|---|---|
+| `meta-row-N` classes | `is-max` when `rank >= maxRank`; `is-poor` when not maxed **and** `meta.credits < nextCost`. |
+| `meta-N-name` | `VL_CONTENT.metaName(N)` |
+| `meta-N-desc` | `VL_CONTENT.metaDesc(N)` |
+| `meta-N-pips` | children are `<i>` (HTML defaults: 5,5,5,5,5,3,4 pips). Set `pips.dataset.max = String(maxRank)` and toggle class `on` on child `k` for `k < rank`. CSS hides pips beyond `data-max`. |
+| `btn-meta-N` `button.meta-buy` | `disabled = maxed \|\| poor`. Click → `CMD_BUY_META` (4), `a = N`. |
+| `.meta-buy-label` (inside `btn-meta-N`) | `VL_CONTENT.buttons.buy` (`BUY`) or `buttons.maxed` (`MAX`) when maxed. |
+| `meta-N-cost` | `VL_CONTENT.fmt.commas(nextCost)`; CSS hides it when the row has `is-max`. |
+
+Cost table fallback (if `constants.metaUpgrades` is missing): id 0/1/3 `[40,70,110,160,220]`,
+id 2 `[60,100,150,210,280]`, id 4 `[50,90,140,200,270]`, id 5 `[50,100,170]`,
+id 6 `[40,80,140,200]`; max ranks `5,5,5,5,5,3,4`.
+`meta-N-name/desc` and the pip counts are already correct in the static HTML —
+re-writing them on every sync is harmless.
+
+### 4.5 Level-up overlay — `#levelup-screen` `section.overlay`
+
+| Id | Set |
+|---|---|
+| `lu-kicker` | `VL_CONTENT.levelup.kicker(state.level)` → `LEVEL 5` |
+| `lu-title` | `VL_CONTENT.levelup.title` (static) |
+| `lu-pending` | `hidden = !(state.pendingLevels > 1)`; text `VL_CONTENT.levelup.pending(state.pendingLevels)` → `+2 MORE WAITING` |
+| `offer-cards` | static grid wrapper (3 columns) |
+| `offer-0`, `offer-1`, `offer-2` | `button.offer-card` `[data-slot="0|1|2"]` `[data-upg="<id>"]` `«is-new»` `«is-empty»` |
+| `offer-N-tag` | text `VL_CONTENT.levelup.newTag` (`NEW`); visibility comes from `is-new` on the card — toggle `is-new` when the offered upgrade is currently rank 0 (so the pick would be rank 1) |
+| `offer-N-name` | `VL_CONTENT.upgradeName(id)` — wraps to two lines inside the card; no `<br>` needed |
+| `offer-N-pips` | set `pips.dataset.max = String(maxRank)` and toggle `on` on children `k < nextRank` (`nextRank = rank + 1`). Children are 5 `<i>`; CSS trims to `data-max` |
+| `offer-N-effect` | `VL_CONTENT.upgradeEffect(id)` (contains `\n`; element is `white-space: pre-line`) |
+| `btn-reroll` `button.btn.btn-ghost.reroll-btn` | `disabled = state.rerolls <= 0`; click → `CMD_REROLL` (2) |
+| `reroll-label` | `VL_CONTENT.levelup.reroll` (`REROLL`) or `levelup.rerollOut` (`NO REROLLS`) |
+| `reroll-left` | `VL_CONTENT.levelup.rerollLeft(state.rerolls)` → `×2` |
+
+- `data-upg` selects the CSS sigil (ten hand-built marks, 0..9). Set it before
+  the card becomes visible or it will show mark 0 for a frame.
+- If an offer slot is `null` (should not happen in mode 2), add `is-empty` to
+  the card and set `data-upg="99"`; the card dims and ignores pointer events.
+- Card click → `CMD_CHOOSE` (1), `a = slot` (0..2). Keys `1`/`2`/`3` do the same;
+  `R` sends `CMD_REROLL`. The `.offer-hot` badges (`1`, `2`, `3`) are static.
+- When the overlay opens, call `fillOffers` **and** give focus to nobody in
+  particular (keys are handled on `window`); after choosing, blur
+  `document.activeElement`.
+- `#lu-pending` must be hidden before the overlay is shown when
+  `pendingLevels <= 1`.
+
+### 4.6 Pause overlay — `#pause-screen` `section.overlay.overlay-center`
+
+| Id | Note |
+|---|---|
+| `pause-kicker`, `pause-title`, `pause-note` | static text (`RUN SUSPENDED`, `PAUSED`, `ABANDON BANKS CREDITS AND ENDS THE RUN.`) |
+| `btn-resume` | click → unpause (page-owned) |
+| `btn-abandon` | click → `CMD_ABANDON` (6) → mode 3; game.js then shows the summary with `lastRun` |
+
+Show only while the game is paused. No other DOM inside needs updating.
+
+### 4.7 Summary overlay — `#summary-screen` `section.overlay.overlay-center.summary`
+
+Set the variant class on **`#summary-screen`**: `dead` (mode 3) or `victory`
+(mode 4, remove `dead`) — CSS switches the ember/cyan accent and the button
+colour. Then fill from `state.lastRun`:
+
+| Id | Dead | Victory |
+|---|---|---|
+| `sum-kicker` | `VL_CONTENT.summary.dead.kicker(lastRun.sector)` → `RUN ENDED · SECTOR 2 OF 3` | `VL_CONTENT.summary.victory.kicker` → `ALL THREE SECTORS CLEARED` |
+| `sum-title` | `summary.dead.title` → `SIGNAL LOST` | `summary.victory.title` → `RUN COMPLETE` |
+| `sum-line` | `summary.dead.line` | `summary.victory.line` |
+| `sum-sector` | `VL_CONTENT.summary.sectorOf(lastRun.sector, 3)` | same |
+| `sum-time` | `VL_CONTENT.fmt.clock(lastRun.timeMs)` | same |
+| `sum-level` | `String(lastRun.level)` | same |
+| `sum-kills` | `VL_CONTENT.summary.killsOf(lastRun.kills)` | same |
+| `sum-credits` | `VL_CONTENT.summary.creditsBanked(lastRun.credits)` → `+312` (gold) | same |
+| `sum-bosses` | `String(lastRun.bosses)` | same |
+| `btn-retry-label` | `summary.dead.retry` (`RETRY`) | `summary.victory.retry` (`RUN AGAIN`) |
+
+Buttons: `#btn-retry` → `CMD_START` (3) with the selected ship and a fresh
+seed (works from modes 3/4); `#btn-to-title` → `CMD_DISMISS` (7) → mode 0.
+Labels for the static `dt`s (`SECTOR REACHED`, `TIME`, `LEVEL`, `KILLS`,
+`CREDITS BANKED`, `BOSSES DOWN`) are already in the HTML.
+
+---
+
+## 5. `content.js` — `window.VL_CONTENT`
+
+All strings live here; `index.html` ships the same defaults, so a field is
+only strictly required if you retune copy. Builders:
+
+| Path | Returns |
+|---|---|
+| `fmt.commas(n)` / `fmt.clock(ms)` → `M:SS` / `fmt.secs(ms)` → `1.4S` / `fmt.signed(n)` | formatters |
+| `shipName(id)` / `shipRole(id)` | `INTERCEPTOR` / `BALANCED`, … |
+| `upgradeName(id)` / `upgradeEffect(id)` | name and two-line effect (`\n`) for upgrades 0..9 |
+| `metaName(id)` / `metaDesc(id)` / `metaIndex(id)` | meta upgrade copy, `01`..`07` |
+| `enemyName(kind)` / `bossName(sector)` | `SCOUT`…, `ASH WARDEN`, `THE HOLLOW CHOIR`, `THE VOID TYRANT` |
+| `hud.*` | `hull`, `shield`, `dash`, `dashReady`, `dashCooling(ms)`, `sector(s,total)`, `phaseWave`, `phaseBoss`, `kills`, `credits`, `time`, `level(lv)`, `reroll(n)`, `bossPct(frac)` |
+| `keys[]`, `keyHints()` | `[{k:'WASD',t:'MOVE'},…]`; `keyHints()` joins the actions with ` · ` |
+| `sound.*` | `on`, `off`, `ariaOn`, `ariaOff` |
+| `titleScreen.*` | `kicker`, `tagline` (`\n`), `note`, `start`, `startSub`, `shipTitle`, `refitTitle`, `refitSub`, `fastest(ms)`, `bestSector(sector,total)`, `record{…}` |
+| `buttons.*` | `select`, `selected`, `unlock(cost)`, `buy`, `maxed`, `start`, `resume`, `abandon`, `retry`, `runAgain`, `toTitle` |
+| `levelup.*` | `kicker(level)`, `title`, `pending(n)`, `reroll`, `rerollOut`, `rerollLeft(n)`, `hotkey(slot)`, `newTag`, `take` |
+| `pause.*` | `kicker`, `title`, `resume`, `abandon`, `note` |
+| `summary.*` | `dead{kicker(sector),title,line,retry}`, `victory{kicker,title,line,retry}`, `stats{…}`, `sectorOf(s,total)`, `creditsBanked(n)`, `killsOf(n)`, `toTitle` |
+| `aria.*` | `canvas`, `bossBar(name,frac)`, `levelupOffer(slot,name)`, `reroll(n)`, `vitals(hull,hullMax,shield,shieldMax)` |
+
+Voice: terse, confident, dry. HUD labels are one or two words. If you add copy,
+keep it to one line (ElvPixels is wide: ~12 px per character for ElvPx12 at
+12 px, so a 700 px card subtitle holds ~50 characters).
+
+---
+
+## 6. `scene.js` — `window.VoidLanceScene`
+
+### 6.1 API
+
+```js
+VoidLanceScene.W, .H            // 1280, 720 logical canvas px
+VoidLanceScene.WORLD_W, .WORLD_H // 1600, 900 world px
+VoidLanceScene.SCALE            // 1.0
+VoidLanceScene.mount(canvas, constants)  // once; returns true on success
+VoidLanceScene.draw(frame, dtMs)         // every rAF
+VoidLanceScene.info()                    // diagnostics for verify_ui.mjs (see below)
+```
+
+- **`mount(canvas, constants)`** — call once after the DOM is parsed. Pass
+  `adapter.constants()` if it is already available, otherwise `null` (the
+  renderer does not depend on it). It caches the 2D context, reads
+  `devicePixelRatio` (clamped 1..2) and sizes the backing store
+  (`canvas.width = 1280*dpr`, `canvas.height = 1440` at dpr 2), listens for
+  resize / DPR changes and `prefers-reduced-motion` changes, bakes its
+  textures (star list, nebula, glows), and kicks off the image loads. Loading is
+  async and non-blocking; `draw()` works before any image has arrived.
+- **`draw(frame, dtMs)`** — idempotent and defensive. `frame`:
+
+```js
+{
+  nowMs: performance.now(),      // any monotonic ms clock
+  state: State,                  // CONTRACT §4 shape (mode, sector, upgrades, offers, boss, player, flags, lastRun, meta …)
+  entities: { count, list: [ { kind, subtype, flags, hpPct, x, y, vx, vy, hp, maxHp } ] }, // px units
+  events: [ { type, a, b, x, y, c } ]  // px units; pass the events drained this frame
+}
+```
+
+  `draw` handles `null`/`{}` frames, missing `entities`/`events`, empty lists,
+  `dtMs <= 0`, `NaN`, and `dtMs > 50` (clamped to 50). Unknown event types are
+  ignored. `frame.events` is consumed once per call — pass each event exactly
+  once (the adapter's `events()` drains, so just forward what it returns).
+- **`info()`** — `{ mounted, dpr, scale, world, view, camera:{x,y}, reduced,
+  particles, floats, rings, assets:{name:'ok'|'pending'|'failed'} }`. Handy for
+  `verify_ui.mjs`: assert `mounted === true`, every asset `'ok'`, `dpr` as
+  expected, camera within `0..320 × 0..180`.
+
+### 6.2 Scale, camera, coordinates
+
+- **World → canvas scale: `SCALE = 1.0`** — 1 world px = 1 logical canvas px.
+  The camera centres on the player and clamps to the world, so the 1280×720
+  window slides inside the 1600×900 arena:
+  `cam.x = clamp(player.x - 640, 0, 320)`, `cam.y = clamp(player.y - 360, 0, 180)`.
+  While the player is absent (dead/victory) the camera holds its last position.
+- **Mode 0 (title):** camera idles around `(160, 90)` on a slow drift, and the
+  renderer draws the attract scene in world space (three actors in the band
+  left of the title panels, trading bolts).
+- Shake is applied to the world transform only (background gets ~25 % of it);
+  the HUD is DOM and never shakes.
+- Screen position of a world point: `sx = x - cam.x`, `sy = y - cam.y`. This
+  matters only if you want click-to-aim hit tests; aim in `CMD_INPUT` is
+  player-relative, so you don't need it.
+
+### 6.3 What `draw` reads
+
+- `state.mode` (`0` title → attract scene; `1`/`2` run → player drawn; `3`/`4` →
+  no player ship, world keeps rendering behind the summary; `state` can be
+  absent → treated as mode 0).
+- `state.upgrades[0]` (Twin Cannon → extra side gun pods on the player hull),
+  `state.upgrades[5]` (Rear Turret → rear-facing guns), `state.upgrades[4]`
+  (Missile Rack → no hull change; missiles come from entities).
+- `state.player.invulnMs` (blink), `state.player.shield` (bubble when > 0).
+- `state.sector` (boss name is HUD-only; no effect in canvas).
+- `entities.list[]`: `kind` 0 player (`subtype` = ship 0..2, `flags` bit0 =
+  invuln/dash), 1 player bullet (`subtype` 0 pulse / 1 spread / 2 rear),
+  2 enemy bullet (`subtype` 0 laser / 1 radial plasma / 2 missile / 3 boss
+  orb), 3 enemy (`subtype` 0 scout / 1 fighter / 2 cruiser / 3 boss, `flags`
+  bit0 hit flash, bit1 elite — reserved, currently unused by Lane A per
+  README.md, the renderer still draws a bracket + 12 % scale if set —
+  bit2 boss phase 2), 4 xp orb (`subtype` 0 small /
+  1 large), 5 player missile (subtype 0). `vx/vy` (px per tick) give heading
+  and thruster orientation; `hpPct/hp/maxHp` are not used for drawing.
+- `events[]` — see the table below.
+
+### 6.4 Assets (all under `web/assets/`, loaded lazily by `scene.js`)
+
+`scene.js` requests these 38 files by name; everything else in the kit is
+unused by the canvas (and by `index.html`, except three ship sprites in the
+ship-card art).
+
+| Role | Sprite(s) | Draw notes |
+|---|---|---|
+| Player Interceptor (ship 0) | `ships/ship_small_body` + `ship_gun_green` | 0.60× native (≈33×63 px), gun at (0.50, 0.36), cyan tint |
+| Player Juggernaut (ship 1) | `ships/ship_medium_body` + `ship_gun_huge` (0.50, 0.30) + `ship_gun_dual_gray` (0.50, 0.52) | 0.54× (≈33×97 px) |
+| Player Phantom (ship 2) | `ships/ship_small_b_body` + `ship_gun_gray` (0.50, 0.35) | 0.60× |
+| Enemy Scout (0) | `ships/ship_small_body`, no gun | 0.41× (22 px wide), ember tint |
+| Enemy Fighter (1) | `ships/ship_medium_body_b` + `ship_gun_red` (0.50, 0.34) | 0.42× (26 px) |
+| Enemy Cruiser (2) | `ships/ship_medium_body` + `ship_gun_dual_green` (0.50, 0.32) + `ship_gun_red` (0.50, 0.56) | 0.68× (42 px); +12 % and a rotating bracket when `flags` bit1 (elite) |
+| Boss (3) | `ships/ship_large_body` + `ship_gun_huge` (0.50, 0.28) + `ship_big_gun_dual` (0.50, 0.50) + `ship_gun_dual_gray` (0.50, 0.76) | 0.62× (≈76×228 px); rotating target brackets, brighter when `flags` bit2 (phase 2) |
+| Wrecks | `ship_medium_body_destroyed`, `ship_large_body_destroyed`, `ship_gun_huge_destroyed`, `ship_big_gun_dual_destroyed` | spawned on KILL of a cruiser / boss |
+| Hit flash | `*_hit` gun variants + a baked white hull silhouette | drawn when enemy `flags` bit0 |
+| Player bullet 0 pulse | `lasers/laser_15` | 76 px wide, rotated to travel angle, additive |
+| Player bullet 1 spread pellet | `lasers/laser_10` | 30 px orb |
+| Player bullet 2 rear bolt | `lasers/laser_07` | 28 px orb |
+| Enemy bullet 0 laser (fighter, and boss 5-way) | `lasers/laser_14` | 74 px, rotated |
+| Enemy bullet 1 radial plasma (cruiser) | `lasers/laser_02` | 40 px orb |
+| Enemy bullet 2 missile | `missiles/missile_red_01..03` + `lasers/laser_37` trail | 34 px, 10 fps loop, drawn at `angle + π` (source nose points left) |
+| Enemy bullet 3 boss radial orb | `lasers/laser_03` | 58 px pulsing orb |
+| Player missile (kind 5) | `missiles/missile_green_01..03` + `laser_37` trail | 34 px, `angle + π` |
+| XP orbs, stars, nebula, particles, shield bubble, rings, placeholder text | procedural | no assets |
+
+Deliberate omissions / substitutions:
+- **`assets/stars_bg.png` is not loaded.** The `Stars/` source is a sticker
+  sheet of cartoon star badges, not a sky (see `tools/ASSETS.md`). The starfield
+  is procedural: 150 far + 78 mid + 26 near stars, parallax tied to the camera,
+  a soft twinkle, an occasional shooting star, plus a baked teal nebula wash.
+- **Boss 5-way spread** bullets are `subtype 0` just like fighter bolts, so
+  they use `laser_14`; `laser_42` / `laser_41` stay unused.
+- `laser_42`, `laser_37` etc. are listed above where used; `misc/shootzy_*`
+  and `missile_yellow_*` are unused (placeholder grade / spare).
+- Ship-card art in `index.html` references `assets/ships/ship_small_body.png`,
+  `ship_gun_green.png`, `ship_medium_body.png`, `ship_big_gun_dual.png`,
+  `ship_small_b_body.png`, `ship_gun_gray.png` directly as `<img>`.
+
+**Tints** are baked once per sprite at first use: player = mix 34 % toward cyan
++ 10 % lift; enemy = mix 46 % toward ember; hit flash = flat white silhouette.
+Guns are drawn rotated 180° (source barrels point down, hulls point up).
+
+**Failures:** a sprite that fails to load logs one
+`[VoidLanceScene] asset missing: …` warning and falls back — ships draw as a
+labelled striped placeholder (`SHIP`, `SCOUT`, `FIGHTER`, `CRUISER`, `BOSS`),
+projectiles as glowing dots, orbs/rings/particles procedurally. Nothing throws.
+While an image is still `pending` ships draw a small diamond instead.
+
+### 6.5 Event → visual (contract §3 types)
+
+`scene.js` turns drained events into page-local effects; no event changes
+simulation state or DOM. Coordinates are world px.
+
+| Type | Event | Visual |
+|---|---|---|
+| 0 | SHOT (a weapon, x/y muzzle) | cyan muzzle sparks (+smoke for `a=3`); also sets the player's facing to the muzzle direction for 420 ms |
+| 1 | HIT (a target kind, b dmg, x/y, c target subtype) | gold hit sparks; when `a !== 0` a small floating damage number (`b`). README.md says `a` is `3` (enemy) for HIT; `a === 0` (player) is treated as a light spark and left to PLAYER_HIT |
+| 2 | KILL (a enemy kind, b xp, x/y, c credit) | explosion scaled by kind (big + ring + smoke for boss), `+c` gold float, wreck sprite for cruiser/boss |
+| 3 | PLAYER_HIT (a 0 hull / 1 shield, b dmg, x/y) | shield: cyan ripple ring + bright bubble flash; hull: ember sparks + red screen-edge vignette + shake(6, 260 ms) |
+| 4 | DASH (x/y) | dash after-image ghosts for 165 ms + ring + sparks |
+| 5 | PICKUP (a 0 xp, b amount, x/y) | gold dot sparkle; `+b` float when `a !== 0` |
+| 6 | LEVEL_UP (a level, b pending, x/y) | cyan ring burst at the player, cyan screen flash |
+| 7 | BOSS_SPAWN (a sector, x/y, c hp) | ember dashed telegraph ring expanding at (x,y) for 1.4 s, small flash + shake |
+| 8 | BOSS_DOWN (a sector, x/y, c credit) | triple explosion, shockwave ring, `+c` float, ember flash, shake(14, 820 ms) |
+| 9 | SECTOR_CLEAR (a sector, x/y player, c bonus) | cyan ring at player, `+c` gold float, soft flash |
+| 10 | VICTORY | cyan-white screen flash |
+| 11 | DEATH (a sector, x/y, c banked) | big explosion + shockwave, ember flash, shake(12, 700 ms) |
+| 12 | UPGRADE (a id, b rank, x/y) | small cyan ring + sparks at player |
+| 13–15 | REROLL / BUY_META / SHIP_SELECT | no canvas effect |
+| 16 | RUN_START | clears particles/floats/rings/warnings, resets shake/flash, re-anchors the camera |
+| 17 | ENEMY_SHOT (a bullet subtype, x/y) | ember muzzle sparks; bigger for boss orbs (`a=3`), smoke for missiles (`a=2`) |
+| 18 | SHIELD_BREAK (x/y) | cyan ring + shards + flash + shake(4, 220 ms) |
+| other | unknown | ignored |
+
+The title attract scene has its own internal emitter (no events needed).
+
+---
+
+## 7. Wiring recipes
+
+```js
+// boot (DOMContentLoaded or end of body; scripts already sit at the end)
+const S = window.VoidLanceScene, C = window.VL_CONTENT
+await window.VoidLanceAdapter.ready
+S.mount(document.getElementById('game-canvas'), window.VoidLanceAdapter.constants())
+fit()
+// first read + command anchor
+window.VoidLanceAdapter.step(performance.now(), CMD.INPUT?, 0, 0) // see README.md for the anchor rule
+requestAnimationFrame(frame)
+```
+
+Per animation frame:
+
+```js
+function frame(pnow) {
+  const dt = clamp(pnow - last, 0, 100); last = pnow
+  if (!paused) { adapter.step(nowMs(), CMD.INPUT, buttons, aimPacked) }   // CMD 0
+  const state = adapter.read()
+  const entities = adapter.entities()
+  const events = state.mode === 0 ? [] : adapter.events()                 // drained here, once
+  applyUiState(state)          // data-mode + overlay visibility + sounds (see §3)
+  syncHud(state)               // every frame is fine (pure DOM writes)
+  if (modeChanged && state.mode === 0) syncTitle(state)
+  if (titleVisible && dirtyTitle) syncTitle(state)
+  if (state.mode === 2) syncOffers(state)
+  if (state.mode === 3 || state.mode === 4) syncSummary(state)
+  S.draw({ nowMs: pnow, state, entities, events }, paused ? 0 : dt)
+  requestAnimationFrame(frame)
+}
+```
+
+- Sync the title (credits, ship cards, meta rows, record) whenever mode becomes
+  `0`, after any `SELECT_SHIP` / `BUY_META` command, and after a run ends;
+  syncing it every frame also works (it is ~120 text/style writes).
+- Sync the offers when mode becomes `2` **and** after each `REROLL` (they
+  change on reroll).
+- Any command that returns `changed = 1` should be followed by `read()` and a
+  sync before the next paint.
+- Pause: `P` / `Esc` in mode 1 (and `Esc` to resume). While paused, stop
+  stepping the sim, keep drawing with `dtMs = 0`, show `#pause-screen`
+  (`btn-resume` → unpause; `btn-abandon` → `CMD_ABANDON`).
+- `M` toggles mute everywhere (also flips `#sound-toggle` classes/labels via
+  your audio state).
+
+### 7.1 Buttons → commands
+
+| Control | Command (`game.step(now, cmd, a, b)`) |
+|---|---|
+| `#btn-start` | `CMD_START` 3, `a` = ship id to launch, `b` = fresh random seed u32 |
+| `#ship-0/1/2` | `CMD_SELECT_SHIP` 5, `a` = 0/1/2 |
+| `#btn-meta-0..6` | `CMD_BUY_META` 4, `a` = 0..6 |
+| `#offer-0/1/2` | `CMD_CHOOSE` 1, `a` = 0/1/2 (only in mode 2) |
+| `#btn-reroll` | `CMD_REROLL` 2 (only in mode 2) |
+| `#btn-retry` | `CMD_START` 3, `a` = selected ship, `b` = fresh seed (valid from modes 3/4) |
+| `#btn-to-title` | `CMD_DISMISS` 7 (from modes 3/4) |
+| `#btn-resume` | page-owned unpause |
+| `#btn-abandon` | `CMD_ABANDON` 6 |
+| `#sound-toggle` | page-owned mute toggle |
+
+### 7.2 Keyboard (owned by `game.js`; the DOM only labels it)
+
+| Key | Where | Action |
+|---|---|---|
+| `W A S D` / arrows | mode 1 | move (buttons bitmask bits 0..3) |
+| mouse move | mode 1 | aim (`b` packed i16 dx,dy); auto-fire needs no input |
+| `Space` | mode 1 | dash (bit 4, edge) — also `preventDefault()` so the page doesn't scroll |
+| `P`, `Esc` | mode 1 / paused | pause / resume (`Esc` while paused resumes; `Esc` elsewhere is yours) |
+| `M` | everywhere | mute toggle (do this **before** overlay early-returns so it works on title/pause) |
+| `1` `2` `3` | mode 2 | choose offer slot 0..2 |
+| `R` | mode 2 | reroll |
+| `Enter` | mode 0 | start run (the START button shows `ENTER`) |
+| `Enter` / `Esc` | modes 3/4 | optional: retry / back to title |
+
+Ignore key repeat for dash and for `M`/`P`; ignore keys with ctrl/meta/alt.
+Blur focused buttons after click (`e.currentTarget.blur()`) so `Space` during
+play cannot re-activate them.
+
+---
+
+## 8. Responsive / mobile intent
+
+- The stage is a fixed **1280×720** box, scaled with `transform: scale(s)` and
+  centred in `#viewport` (letterboxed on a dark radial background).
+  `game.js fit()`:
+
+```js
+function fit() {
+  const vw = window.innerWidth, vh = window.innerHeight
+  const compact = vw < 760
+  document.getElementById('viewport').classList.toggle('compact', compact)
+  const s = Math.min(vw / 1280, vh / 720)
+  document.getElementById('stage').style.transform = 'scale(' + s.toFixed(5) + ')'
+}
+window.addEventListener('resize', fit); window.addEventListener('orientationchange', fit)
+```
+
+  Call `fit()` once before the first draw and on resize. `scene.mount` handles
+  DPR itself on resize; you do not need to tell it.
+- **Compact (`vw < 760`):** `#viewport.compact` (set by `game.js fit()`) pins
+  the stage to the **top** and centres it horizontally — CSS switches the
+  transform origin to `top center` and `justify-content: center`, so a 390 px
+  phone gets the full 390×219 stage at 16:9 (`x = 0, y = 0`), and a short
+  landscape window gets the 16:9 stage centred with dark side bars.
+- **The dock (`#mobile-note`, CSS only):** everything below the stage is
+  filled by a compact-only plate that starts exactly at the stage's bottom edge
+  (`top: min(56.25vw, 100dvh)` inside `#viewport.compact`) and runs to the
+  bottom of the viewport:
+  - a hairline cyan edge under the stage (stage `box-shadow`) and a 30 px rail
+    reading `VOIDLANCE // DOCKED` (left, dim cyan) and `1280 × 720` (right,
+    faint) over a hairline rule;
+  - a dark teal pool with faint scanlines (the viewport's radial background
+    shows through);
+  - a centred notice block — cyan diamond mark, `NEEDS KEYBOARD + MOUSE`
+    (ink, ElvPx12; the two halves are separate `nowrap` spans so it wraps
+    cleanly below ~360 px wide), a hairline rule, `BEST ON DESKTOP` (gold);
+  - viewfinder corner brackets at the bottom-left/right of the dock.
+  The plate is `overflow: hidden`, so in a short landscape window (where the
+  stage already fills the height and the dock has zero height) it disappears
+  completely. It is a static notice — `game.js` does not need to show, hide,
+  fill or measure it, and it stays visible during a run (the game genuinely
+  needs keyboard + mouse; touch controls are **out of scope** for wave 1).
+- Tested widths/heights: 1280×720 (native), 1440×900 (letterboxed), 1920×1080
+  (scaled ×1.5), 390×844 portrait compact, 600×900 portrait compact,
+  740×360 landscape compact; `#stage` is crisp at DPR 2.
+
+---
+
+## 9. Reduced motion
+
+- CSS: `@media (prefers-reduced-motion: reduce)` collapses all DOM animation
+  and transition durations to 1 ms (title reveal, card lift on hover, low-hull
+  blink). Every state change is still visible.
+- `scene.js` re-reads the media query on mount and on change:
+  - no screen shake, no shooting star, no star twinkle, no shimmer rotation
+    (shield arcs, elite rings, boss brackets hold still), no i-frame blink
+    (player instead dims to 0.8 alpha), no particle flicker;
+  - flashes are 35 % as strong; the damage/level vignettes stay as tints
+    (on player hit, low hull) but the low-hull pulse stops;
+  - bullets, orbs, particles, rings, floats and the attract scene still render.
+- `game.js`: check `matchMedia('(prefers-reduced-motion: reduce)').matches`
+  before any DOM `.animate()` or scroll effects.
+
+---
+
+## 10. Gotchas / Lane C notes
+
+- **Do not set `#game-canvas` width/height or its CSS size** — `scene.mount`
+  owns the backing store, `style.css` owns the 1280×720 CSS box.
+- **`data-mode` must be kept in sync.** If `#stage[data-mode]` stays `"0"`,
+  the HUD stays hidden; if it never leaves `"0"`, the HUD stays hidden in runs.
+- **`#hud-sector.boss`** is the only switch for the wave ↔ boss layout; the
+  boss spans must already hold the new name/percentage when the class flips.
+- **Offer `data-upg`** must be set together with name/effect/pips; it selects
+  the sigil.
+- **`#lu-pending.hidden`** must be managed explicitly (`pendingLevels > 1`).
+- **`#summary-screen`** needs its `dead` / `victory` class toggled, not just
+  the text.
+- The score/credit numbers use `VL_CONTENT.fmt.commas` (thousands separators);
+  clocks are `M:SS` with no leading zero on minutes.
+- `index.html` does not contain `game.js`-style inline handlers, and nothing in
+  Lane C sets timers or reads storage. `voidlance.save.v1` is Lane D's.
+- Read the wave length from `constants.sectors[i].waveMs` for the HUD timer
+  (`DESIGN.md` has the tuned values: 75 s / 85 s / 95 s; `CONTRACT.md`'s
+  60/70/80 s are the untuned originals). If `constants` is unavailable, the
+  code example above (`await adapter.ready` before `mount`) avoids needing a
+  fallback at all.
+- Stills in `web/screenshots/ui-*.png` were rendered through a throwaway stub
+  with synthetic states to pin the visual design; the live page will differ in
+  content, not in layout.

@@ -1,0 +1,19 @@
+/// VoidLance — deterministic game core.
+///
+/// Pure integer simulation of the twin-stick survivor roguelite: no host
+/// access, no clock, no stdio (`caps: []`). The caller passes elapsed
+/// milliseconds, so the same code runs natively under `blood test` and
+/// compiles to wasm.
+///
+/// Batches cover only `src/` in this package.
+Package {
+    name: "voidlance"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    ffi: Ffi { symbols: ["game_*"] }
+    batches: [
+        Batch { name: "voidlance", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

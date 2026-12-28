@@ -1,0 +1,315 @@
+namespace voidlance
+
+/// Snapshot format version written at offset 0.
+pub const SNAPSHOT_VERSION: u32 = 1
+
+// Version 1 layout, 512 bytes, every field little-endian (CONTRACT.md §3):
+//
+//   0    u32 version = 1
+//   4    u32 mode (0 title, 1 run, 2 level_up, 3 dead, 4 victory)
+//   8    u32 sector (1..3)
+//   12   u32 ship_class
+//   16   u64 run_time_ms
+//   24   u64 sector_time_ms
+//   32   u32 kills
+//   36   u32 level
+//   40   u32 xp
+//   44   u32 xp_next
+//   48   u32 credits_earned
+//   52   u32 pending_levels
+//   56   u32 rerolls
+//   60   u32 flags (bit0 boss_active)
+//   64   u64 meta.credits
+//   72   u32 meta.ranks (4 bits per id)
+//   76   u32 meta.ships_unlocked
+//   80   u32 meta.ship_selected
+//   84   u32 meta.runs
+//   88   u32 meta.wins
+//   92   u32 meta.best_sector
+//   96   u32 meta.bosses
+//   100  u32 reserved 0
+//   104  u64 meta.best_time_ms
+//   112  u64 meta.total_kills
+//   120  u64 meta.lifetime_credits
+//   128  i32 player.x (1/16 px)
+//   132  i32 player.y
+//   136  i32 player.hull
+//   140  i32 player.hull_max
+//   144  i32 player.shield
+//   148  i32 player.shield_max
+//   152  u32 player.dash_cd_ms
+//   156  u32 player.dash_cd_max_ms
+//   160  u32 player.invuln_ms
+//   164  u32 player.fire_cd_ms
+//   168  u32 upgrades[10] (offset 168 + id*4)
+//   208  u32 offer[0] (upgrade id + 1, 0 = none)
+//   212  u32 offer[1]
+//   216  u32 offer[2]
+//   220  u32 boss_hp
+//   224  u32 boss_max_hp
+//   228  u32 enemies_alive
+//   232  u32 seed
+//   236  u32 run_ship
+//   240  u32 last_kills
+//   244  u32 last_sector
+//   248  u32 last_credits (banked)
+//   252  u32 last_victory
+//   256  u64 last_time_ms
+//   264  u32 last_level
+//   268  u32 last_bosses
+//   272  u32 dash_charges
+//   276..511 zero
+
+pub fn put_u16(mut out: [u8], at: u64, v: u16) {
+    out[at] = (v & 0xFF).to_u8()
+    out[at + 1] = ((v >> 8) & 0xFF).to_u8()
+}
+
+pub fn put_u32(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 0xFF).to_u8()
+    out[at + 1] = ((v >> 8) & 0xFF).to_u8()
+    out[at + 2] = ((v >> 16) & 0xFF).to_u8()
+    out[at + 3] = ((v >> 24) & 0xFF).to_u8()
+}
+
+pub fn put_u64(mut out: [u8], at: u64, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        out[at + i] = ((v >> (i * 8)) & 0xFF).to_u8()
+        i += 1
+    }
+}
+
+pub fn get_u16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+pub fn get_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+pub fn get_u64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v |= b[at + i].to_u64() << (i * 8)
+        i += 1
+    }
+    v
+}
+
+/// Writes the 512-byte snapshot v1 of `s` into `out`. Returns 512, or 0 when
+/// `out` is shorter than 512 (nothing written).
+pub fn write_snapshot(s: State, mut out: [u8]) -> u32 {
+    if out.len() < SNAPSHOT_BYTES { return 0 }
+    let i: u64 = 0
+    while i < SNAPSHOT_BYTES {
+        out[i] = 0u8
+        i += 1
+    }
+    put_u32(mut out, 0, SNAPSHOT_VERSION)
+    put_u32(mut out, 4, s.mode)
+    put_u32(mut out, 8, s.sector)
+    put_u32(mut out, 12, s.ship_class)
+    put_u64(mut out, 16, s.run_time_ms)
+    put_u64(mut out, 24, s.sector_time_ms)
+    put_u32(mut out, 32, s.kills)
+    put_u32(mut out, 36, s.level)
+    put_u32(mut out, 40, s.xp)
+    put_u32(mut out, 44, s.xp_next)
+    put_u32(mut out, 48, s.credits_earned)
+    put_u32(mut out, 52, s.pending_levels)
+    put_u32(mut out, 56, s.rerolls)
+    put_u32(mut out, 60, s.flags)
+    put_u64(mut out, 64, s.meta_credits)
+    put_u32(mut out, 72, s.meta_ranks)
+    put_u32(mut out, 76, s.ships_unlocked)
+    put_u32(mut out, 80, s.ship_selected)
+    put_u32(mut out, 84, s.runs)
+    put_u32(mut out, 88, s.wins)
+    put_u32(mut out, 92, s.best_sector)
+    put_u32(mut out, 96, s.meta_bosses)
+    put_u32(mut out, 100, 0)
+    put_u64(mut out, 104, s.best_time_ms)
+    put_u64(mut out, 112, s.total_kills)
+    put_u64(mut out, 120, s.lifetime_credits)
+    put_u32(mut out, 128, to_fp16(s.px).to_u32())
+    put_u32(mut out, 132, to_fp16(s.py).to_u32())
+    put_u32(mut out, 136, s.hull.to_u32())
+    put_u32(mut out, 140, s.hull_max.to_u32())
+    put_u32(mut out, 144, s.shield.to_u32())
+    put_u32(mut out, 148, s.shield_max.to_u32())
+    put_u32(mut out, 152, s.dash_cd_ms)
+    put_u32(mut out, 156, s.dash_cd_max_ms)
+    put_u32(mut out, 160, s.invuln_ms)
+    put_u32(mut out, 164, s.fire_cd_ms)
+    for id in 0..UPGRADE_COUNT {
+        put_u32(mut out, 168 + id.to_u64() * 4, s.upgrades[id.to_u64()])
+    }
+    put_u32(mut out, 208, s.offers[0])
+    put_u32(mut out, 212, s.offers[1])
+    put_u32(mut out, 216, s.offers[2])
+    put_u32(mut out, 220, s.boss_hp.to_u32())
+    put_u32(mut out, 224, s.boss_max_hp.to_u32())
+    put_u32(mut out, 228, count_alive_enemies(s))
+    put_u32(mut out, 232, s.seed)
+    put_u32(mut out, 236, s.run_ship)
+    put_u32(mut out, 240, s.last_kills)
+    put_u32(mut out, 244, s.last_sector)
+    put_u32(mut out, 248, s.last_credits)
+    put_u32(mut out, 252, s.last_victory)
+    put_u64(mut out, 256, s.last_time_ms)
+    put_u32(mut out, 264, s.last_level)
+    put_u32(mut out, 268, s.last_bosses)
+    put_u32(mut out, 272, s.dash_charges)
+    SNAPSHOT_BYTES.to_u32()
+}
+
+/// Reads and validates a snapshot v1. Returns `.None` when the buffer is
+/// shorter than 512 bytes or any rule fails; a valid snapshot restores
+/// exactly the fields it carries (entities are not part of the snapshot).
+pub fn read_snapshot(c: [u8]) -> Option<State> {
+    if c.len() < SNAPSHOT_BYTES { return .None }
+    if get_u32(c, 0) != SNAPSHOT_VERSION { return .None }
+    let mode = get_u32(c, 4)
+    if mode > MODE_VICTORY { return .None }
+    let sector = get_u32(c, 8)
+    if sector < 1 || sector > SECTOR_COUNT { return .None }
+    let ship_class = get_u32(c, 12)
+    if ship_class >= SHIP_COUNT { return .None }
+    let run_ship = get_u32(c, 236)
+    if run_ship >= SHIP_COUNT { return .None }
+
+    // Upgrade ranks <= max.
+    for id in 0..UPGRADE_COUNT {
+        let r = get_u32(c, 168 + id.to_u64() * 4)
+        if r > upgrade_max_rank(id) { return .None }
+    }
+    // Meta ranks nibbles <= max, unused bits zero.
+    let meta_ranks = get_u32(c, 72)
+    if !meta_ranks_valid(meta_ranks) { return .None }
+    // Ship unlock mask: bits 0..2 only, bit0 always set, selected unlocked.
+    let mask = get_u32(c, 76)
+    if (mask & ~7u32) != 0 { return .None }
+    if (mask & 1u32) == 0 { return .None }
+    let selected = get_u32(c, 80)
+    if selected >= SHIP_COUNT { return .None }
+    if (mask & (1u32 << selected)) == 0 { return .None }
+
+    let pending = get_u32(c, 52)
+    // Offers: distinct valid upgrades below max rank; at least one in mode 2,
+    // none outside mode 2.
+    let seen: u32 = 0
+    let nonzero: u32 = 0
+    for k in 0..OFFER_COUNT {
+        let v = get_u32(c, 208 + k.to_u64() * 4)
+        if v > UPGRADE_COUNT { return .None }
+        if v > 0 {
+            let id = v - 1
+            let bit = 1u32 << id
+            if (seen & bit) != 0 { return .None }
+            seen |= bit
+            if get_u32(c, 168 + id.to_u64() * 4) >= upgrade_max_rank(id) { return .None }
+            nonzero += 1
+        }
+    }
+    if mode == MODE_LEVEL_UP {
+        if nonzero == 0 || pending == 0 { return .None }
+    } else {
+        if nonzero > 0 || pending != 0 { return .None }
+    }
+
+    let flags = get_u32(c, 60)
+    if (flags & ~1u32) != 0 { return .None }
+    let sector_time = get_u64(c, 24)
+    if sector_time > sector_wave_ms(sector) { return .None }
+
+    let hull_max = get_u32(c, 140).to_i32()
+    let hull = get_u32(c, 136).to_i32()
+    let shield_max = get_u32(c, 148).to_i32()
+    let shield = get_u32(c, 144).to_i32()
+    if hull_max < 0 || hull < 0 || hull > hull_max { return .None }
+    if shield_max < 0 || shield < 0 || shield > shield_max { return .None }
+    // In a run (or paused in level-up) the ship is alive and has hull.
+    if (mode == MODE_RUN || mode == MODE_LEVEL_UP) && (hull <= 0 || hull_max < 1) { return .None }
+
+    let level = get_u32(c, 36)
+    let xp = get_u32(c, 40)
+    let xp_next = get_u32(c, 44)
+    if level < 1 || xp_next < 1 || xp >= xp_next { return .None }
+
+    let boss_hp = get_u32(c, 220)
+    let boss_max_hp = get_u32(c, 224)
+    if (flags & 1u32) != 0 {
+        if boss_max_hp != sector_boss_hp(sector).to_u32() { return .None }
+        if boss_hp < 1 || boss_hp > boss_max_hp { return .None }
+    } else if boss_hp != 0 || boss_max_hp != 0 {
+        return .None
+    }
+
+    let dash_cd_ms = get_u32(c, 152)
+    let dash_cd_max_ms = get_u32(c, 156)
+    let dash_charges = get_u32(c, 272)
+    if dash_charges > 1 { return .None }
+    if dash_cd_max_ms > 0 && dash_cd_ms > dash_cd_max_ms { return .None }
+    if mode == MODE_RUN || mode == MODE_LEVEL_UP {
+        if dash_cd_max_ms < 1 { return .None }
+        if (dash_charges == 1) != (dash_cd_ms == 0) { return .None }
+    }
+
+    let s = State.new()
+    s.mode = mode
+    s.sector = sector
+    s.ship_class = ship_class
+    s.run_time_ms = get_u64(c, 16)
+    s.sector_time_ms = sector_time
+    s.kills = get_u32(c, 32)
+    s.level = level
+    s.xp = xp
+    s.xp_next = xp_next
+    s.credits_earned = get_u32(c, 48)
+    s.pending_levels = pending
+    s.rerolls = get_u32(c, 56)
+    s.flags = flags
+    s.boss_hp = boss_hp.to_i32()
+    s.boss_max_hp = boss_max_hp.to_i32()
+    s.meta_credits = get_u64(c, 64)
+    s.meta_ranks = meta_ranks
+    s.ships_unlocked = mask
+    s.ship_selected = selected
+    s.runs = get_u32(c, 84)
+    s.wins = get_u32(c, 88)
+    s.best_sector = get_u32(c, 92)
+    s.meta_bosses = get_u32(c, 96)
+    s.best_time_ms = get_u64(c, 104)
+    s.total_kills = get_u64(c, 112)
+    s.lifetime_credits = get_u64(c, 120)
+    s.px = from_fp16(get_u32(c, 128).to_i32())
+    s.py = from_fp16(get_u32(c, 132).to_i32())
+    s.hull = hull
+    s.hull_max = hull_max
+    s.shield = shield
+    s.shield_max = shield_max
+    s.dash_cd_ms = dash_cd_ms
+    s.dash_cd_max_ms = dash_cd_max_ms
+    s.invuln_ms = get_u32(c, 160)
+    s.fire_cd_ms = get_u32(c, 164)
+    for id in 0..UPGRADE_COUNT {
+        s.upgrades[id.to_u64()] = get_u32(c, 168 + id.to_u64() * 4)
+    }
+    s.offers[0] = get_u32(c, 208)
+    s.offers[1] = get_u32(c, 212)
+    s.offers[2] = get_u32(c, 216)
+    s.seed = get_u32(c, 232)
+    s.run_ship = run_ship
+    s.last_kills = get_u32(c, 240)
+    s.last_sector = get_u32(c, 244)
+    s.last_credits = get_u32(c, 248)
+    s.last_victory = get_u32(c, 252)
+    s.last_time_ms = get_u64(c, 256)
+    s.last_level = get_u32(c, 264)
+    s.last_bosses = get_u32(c, 268)
+    s.dash_charges = dash_charges
+    resume_loaded(mut s)
+    .Some(s)
+}
