@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- VoidLance mark: the cyan diamond from the title kicker, ringed on near-black -->
+  <defs>
+    <radialGradient id="vl-bg" cx="50%" cy="46%" r="64%">
+      <stop offset="0" stop-color="#0d343c"/>
+      <stop offset="1" stop-color="#020609"/>
+    </radialGradient>
+  </defs>
+  <rect width="32" height="32" rx="6" fill="#020609"/>
+  <rect x="1" y="1" width="30" height="30" rx="5" fill="url(#vl-bg)" stroke="#1d7b82" stroke-width="1"/>
+  <path d="M16 4.5 27.5 16 16 27.5 4.5 16Z" fill="#3ef0e0"/>
+  <path d="M16 9.5 22.5 16 16 22.5 9.5 16Z" fill="#04161b"/>
+  <path d="M16 12.5 19.5 16 16 19.5 12.5 16Z" fill="#b9fff8"/>
+</svg>

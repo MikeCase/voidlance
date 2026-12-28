@@ -119,6 +119,8 @@
     // ── title overlay ──────────────────────────────────────────────────────
     titleScreen: {
       kicker: 'TWIN-STICK SURVIVOR',
+      alpha: 'ALPHA',
+      alphaNote: 'EARLY ALPHA BUILD — EXPECT ROUGH EDGES',
       logoTop: 'VOID',
       logoBottom: 'LANCE',
       tagline: 'ONE SHIP. THREE SECTORS.\nNO BACKUP.',

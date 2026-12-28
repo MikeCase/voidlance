@@ -43,6 +43,7 @@ live game): `web/screenshots/ui-title-progress.png`, `ui-combat.png`,
 web/
   index.html        shell + all overlays (static defaults = a fresh save)
   style.css         all layout, states, marks
+  favicon.svg       cyan diamond mark (linked from <head>, served as image/svg+xml)
   content.js        window.VL_CONTENT  — every player-facing string + builders
   scene.js          window.VoidLanceScene — canvas renderer
   fonts/            elv-pixels-10/12/14.ttf + licence
@@ -99,7 +100,7 @@ Notes:
 
 ## 4. DOM reference
 
-Every id below exists in `index.html` with that exact spelling (171 ids).
+Every id below exists in `index.html` with that exact spelling (172 ids).
 "Set" = what `game.js` writes; classes toggled are marked `«class»`.
 
 ### 4.1 Stage
@@ -181,6 +182,7 @@ Left column (over the attract scene):
 | Id | Set |
 |---|---|
 | `title-kicker` | `VL_CONTENT.titleScreen.kicker` (default in HTML) |
+| `title-alpha` | `span.alpha-tag` — the gold **ALPHA** stamp beside the kicker. Static: text = `VL_CONTENT.titleScreen.alpha` (`ALPHA`), `title` attribute = `titleScreen.alphaNote`. `game.js` does not need to touch it (it is a sibling of `#title-kicker`, not a child, so `setText` on the kicker cannot wipe it). |
 | `title-logo` | `h1` wrapper (`aria-label="VoidLance"`) holding the two logo spans; static |
 | `title-logo-top`, `title-logo-bottom` | `VOID` / `LANCE` (static) |
 | `title-tagline` | `VL_CONTENT.titleScreen.tagline` (contains `\n`; element is `white-space: pre-line`) |
@@ -338,7 +340,7 @@ only strictly required if you retune copy. Builders:
 | `hud.*` | `hull`, `shield`, `dash`, `dashReady`, `dashCooling(ms)`, `sector(s,total)`, `phaseWave`, `phaseBoss`, `kills`, `credits`, `time`, `level(lv)`, `reroll(n)`, `bossPct(frac)` |
 | `keys[]`, `keyHints()` | `[{k:'WASD',t:'MOVE'},…]`; `keyHints()` joins the actions with ` · ` |
 | `sound.*` | `on`, `off`, `ariaOn`, `ariaOff` |
-| `titleScreen.*` | `kicker`, `tagline` (`\n`), `note`, `start`, `startSub`, `shipTitle`, `refitTitle`, `refitSub`, `fastest(ms)`, `bestSector(sector,total)`, `record{…}` |
+| `titleScreen.*` | `kicker`, `alpha`, `alphaNote`, `tagline` (`\n`), `note`, `start`, `startSub`, `shipTitle`, `refitTitle`, `refitSub`, `fastest(ms)`, `bestSector(sector,total)`, `record{…}` |
 | `buttons.*` | `select`, `selected`, `unlock(cost)`, `buy`, `maxed`, `start`, `resume`, `abandon`, `retry`, `runAgain`, `toTitle` |
 | `levelup.*` | `kicker(level)`, `title`, `pending(n)`, `reroll`, `rerollOut`, `rerollLeft(n)`, `hotkey(slot)`, `newTag`, `take` |
 | `pause.*` | `kicker`, `title`, `resume`, `abandon`, `note` |
