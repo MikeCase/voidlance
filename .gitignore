@@ -6,6 +6,13 @@
 # Local web verification output that is regenerated on every run
 web/screenshots/tmp/
 
+# Licensed ship sprites (CraftPix Premium): NOT redistributed in this public repo.
+# Regenerate locally with `python3 tools/prep_assets.py`; CI injects them from
+# the private MikeCase/voidlance-assets repo at deploy time.
+web/assets/ships/
+# Contact sheets render the same licensed sprites — local review artifacts only.
+tools/contact_sheets/
+
 # Editor / OS noise
 *.swp
 .DS_Store

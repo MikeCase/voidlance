@@ -21,7 +21,7 @@ Blood→wasm template).
 | Battery printout | `blood test --show-output -k battery` |
 | Types / lints | `blood check` · `blood lint` |
 | wasm ABI verify (node, 413 checks) | `node tools/verify_wasm.mjs` |
-| Browser UI verify (headless Chromium, 208 checks) | `cd web && node verify_ui.mjs` |
+| Browser UI verify (headless Chromium, 234 checks) | `cd web && node verify_ui.mjs` |
 
 `blood` lives in `~/.blood/bin` (prepend to PATH if missing); `build.sh` falls
 back to it. Serve the page over HTTP, not `file://`.
@@ -128,3 +128,31 @@ the frame untouched; every snapshot the sim writes must pass validation
   1/16 px, so a load rounds the player to 1/16 px.
 - `frame_read` after `frame_load` for an enemy-free snapshot is byte-identical;
   with live enemies only `enemies_alive` (228) differs (boss reload: 0 → 1).
+
+## Publishing, licences and private assets
+
+- Public repo: `MikeCase/voidlance` → Pages `https://mikecase.github.io/voidlance/`
+  (`.github/workflows/pages.yml`, uploads `web/`).
+- **CraftPix ship sprites are NOT in the public repo** (`web/assets/ships/` is
+  gitignored). The CraftPix licence (Premium/paid) allows use in the game but
+  not redistribution of the source files. The 21 PNGs live in the private repo
+  `MikeCase/voidlance-assets` (plus a read-only deploy key registered there and
+  the private key stored as the `ASSETS_DEPLOY_KEY` Actions secret on
+  `voidlance`). The Pages workflow clones the private repo, copies
+  `ships/*.png` into `web/assets/ships/`, asserts 21 files, then deploys.
+- Locally `python3 tools/prep_assets.py` regenerates the ships from
+  `~/storage/game-assets/craftpix.net/craftpix-981156-space-shooter-game-kit/`.
+  Contact sheets (`tools/contact_sheets/`) render licensed sprites too and are
+  gitignored.
+- Permitted in the public repo: the 66 Wenrexa laser PNGs (CC0 1.0), the
+  manifest, fonts (Departure Mono OFL 1.1 with licence; Elv Pixels by ElvGames
+  with licence + credit), screenshots of gameplay.
+- Removed for lack of licence: `shipz` ocean ships, `Mega projectile pack`
+  missiles, `shootzy` misc, `Stars/StarsColored` (sticker sheet, not a
+  starfield). Missiles are drawn from CC0 laser sprites; starfield is procedural.
+- `THIRD-PARTY-NOTICES.md` at repo root and `web/THIRD-PARTY-NOTICES.md` (served
+  on Pages) records every third-party term and credit. Keep the copy in `web/`
+  in sync. The root `LICENSE` (MIT) covers only our code/docs.
+- History note: the public git history was rewritten once to drop the
+  unlicensed/CraftPix art. If re-adding assets, never commit `web/assets/ships/`
+  or contact sheets.

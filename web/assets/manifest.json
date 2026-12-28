@@ -1,213 +1,252 @@
 {
-  "generated": "2026-12-28T01:24:01Z",
+  "generated": "2026-12-28T05:15:21Z",
   "counts": {
-    "ships": 40,
+    "ships": 21,
     "lasers": 66,
-    "stars": 1,
-    "missiles": 11,
-    "misc": 3,
-    "files": 122
+    "files": 88
+  },
+  "roles": {
+    "players": [
+      [
+        "player_0_t1",
+        "player_0_t2",
+        "player_0_t3",
+        "player_0_t4",
+        "player_0_t5"
+      ],
+      [
+        "player_1_t1",
+        "player_1_t2",
+        "player_1_t3",
+        "player_1_t4",
+        "player_1_t5"
+      ],
+      [
+        "player_2_t1",
+        "player_2_t2",
+        "player_2_t3",
+        "player_2_t4",
+        "player_2_t5"
+      ]
+    ],
+    "enemies": [
+      "enemy_0",
+      "enemy_1",
+      "enemy_2"
+    ],
+    "bosses": [
+      "boss_1",
+      "boss_2",
+      "boss_3"
+    ]
+  },
+  "display_max_dim": {
+    "player": 64,
+    "enemy_0": 48,
+    "enemy_1": 64,
+    "enemy_2": 92,
+    "boss_1": 150,
+    "boss_2": 150,
+    "boss_3": 150
   },
   "ships": {
-    "ship_big_gun": {
-      "w": 32,
-      "h": 60,
-      "file": "ship_big_gun.png"
+    "player_0_t1": {
+      "w": 160,
+      "h": 129,
+      "file": "player_0_t1.png",
+      "group": "player",
+      "role": "Interceptor",
+      "class": "Interceptor",
+      "class_id": 0,
+      "tier": 1
     },
-    "ship_big_gun_destroyed": {
-      "w": 32,
-      "h": 60,
-      "file": "ship_big_gun_destroyed.png"
+    "player_0_t2": {
+      "w": 160,
+      "h": 149,
+      "file": "player_0_t2.png",
+      "group": "player",
+      "role": "Interceptor",
+      "class": "Interceptor",
+      "class_id": 0,
+      "tier": 2
     },
-    "ship_big_gun_dual": {
-      "w": 32,
-      "h": 66,
-      "file": "ship_big_gun_dual.png"
+    "player_0_t3": {
+      "w": 159,
+      "h": 160,
+      "file": "player_0_t3.png",
+      "group": "player",
+      "role": "Interceptor",
+      "class": "Interceptor",
+      "class_id": 0,
+      "tier": 3
     },
-    "ship_big_gun_dual_destroyed": {
-      "w": 32,
-      "h": 66,
-      "file": "ship_big_gun_dual_destroyed.png"
+    "player_0_t4": {
+      "w": 144,
+      "h": 160,
+      "file": "player_0_t4.png",
+      "group": "player",
+      "role": "Interceptor",
+      "class": "Interceptor",
+      "class_id": 0,
+      "tier": 4
     },
-    "ship_big_gun_dual_hit": {
-      "w": 32,
-      "h": 66,
-      "file": "ship_big_gun_dual_hit.png"
+    "player_0_t5": {
+      "w": 77,
+      "h": 160,
+      "file": "player_0_t5.png",
+      "group": "player",
+      "role": "Interceptor",
+      "class": "Interceptor",
+      "class_id": 0,
+      "tier": 5
     },
-    "ship_big_gun_hit": {
-      "w": 32,
-      "h": 60,
-      "file": "ship_big_gun_hit.png"
+    "player_1_t1": {
+      "w": 160,
+      "h": 146,
+      "file": "player_1_t1.png",
+      "group": "player",
+      "role": "Juggernaut",
+      "class": "Juggernaut",
+      "class_id": 1,
+      "tier": 1
     },
-    "ship_gun_base": {
-      "w": 24,
-      "h": 24,
-      "file": "ship_gun_base.png"
+    "player_1_t2": {
+      "w": 160,
+      "h": 121,
+      "file": "player_1_t2.png",
+      "group": "player",
+      "role": "Juggernaut",
+      "class": "Juggernaut",
+      "class_id": 1,
+      "tier": 2
     },
-    "ship_gun_base_big": {
-      "w": 28,
-      "h": 28,
-      "file": "ship_gun_base_big.png"
+    "player_1_t3": {
+      "w": 160,
+      "h": 134,
+      "file": "player_1_t3.png",
+      "group": "player",
+      "role": "Juggernaut",
+      "class": "Juggernaut",
+      "class_id": 1,
+      "tier": 3
     },
-    "ship_gun_base_big_destroyed": {
-      "w": 28,
-      "h": 28,
-      "file": "ship_gun_base_big_destroyed.png"
+    "player_1_t4": {
+      "w": 138,
+      "h": 160,
+      "file": "player_1_t4.png",
+      "group": "player",
+      "role": "Juggernaut",
+      "class": "Juggernaut",
+      "class_id": 1,
+      "tier": 4
     },
-    "ship_gun_base_dark": {
-      "w": 24,
-      "h": 24,
-      "file": "ship_gun_base_dark.png"
+    "player_1_t5": {
+      "w": 156,
+      "h": 160,
+      "file": "player_1_t5.png",
+      "group": "player",
+      "role": "Juggernaut",
+      "class": "Juggernaut",
+      "class_id": 1,
+      "tier": 5
     },
-    "ship_gun_base_dark_destroyed": {
-      "w": 24,
-      "h": 24,
-      "file": "ship_gun_base_dark_destroyed.png"
-    },
-    "ship_gun_base_destroyed": {
-      "w": 24,
-      "h": 24,
-      "file": "ship_gun_base_destroyed.png"
-    },
-    "ship_gun_dual_gray": {
-      "w": 34,
-      "h": 56,
-      "file": "ship_gun_dual_gray.png"
-    },
-    "ship_gun_dual_gray_destroyed": {
-      "w": 34,
-      "h": 56,
-      "file": "ship_gun_dual_gray_destroyed.png"
-    },
-    "ship_gun_dual_gray_hit": {
-      "w": 34,
-      "h": 56,
-      "file": "ship_gun_dual_gray_hit.png"
-    },
-    "ship_gun_dual_green": {
-      "w": 32,
-      "h": 40,
-      "file": "ship_gun_dual_green.png"
-    },
-    "ship_gun_dual_green_destroyed": {
-      "w": 32,
-      "h": 40,
-      "file": "ship_gun_dual_green_destroyed.png"
-    },
-    "ship_gun_dual_green_hit": {
-      "w": 32,
-      "h": 40,
-      "file": "ship_gun_dual_green_hit.png"
-    },
-    "ship_gun_gray": {
-      "w": 16,
-      "h": 40,
-      "file": "ship_gun_gray.png"
-    },
-    "ship_gun_gray_destroyed": {
-      "w": 16,
-      "h": 40,
-      "file": "ship_gun_gray_destroyed.png"
-    },
-    "ship_gun_gray_hit": {
-      "w": 16,
-      "h": 40,
-      "file": "ship_gun_gray_hit.png"
-    },
-    "ship_gun_green": {
-      "w": 16,
-      "h": 46,
-      "file": "ship_gun_green.png"
-    },
-    "ship_gun_green_destroyed": {
-      "w": 16,
-      "h": 46,
-      "file": "ship_gun_green_destroyed.png"
-    },
-    "ship_gun_green_hit": {
-      "w": 16,
-      "h": 46,
-      "file": "ship_gun_green_hit.png"
-    },
-    "ship_gun_huge": {
-      "w": 32,
-      "h": 76,
-      "file": "ship_gun_huge.png"
-    },
-    "ship_gun_huge_destroyed": {
-      "w": 32,
-      "h": 76,
-      "file": "ship_gun_huge_destroyed.png"
-    },
-    "ship_gun_huge_hit": {
-      "w": 32,
-      "h": 76,
-      "file": "ship_gun_huge_hit.png"
-    },
-    "ship_gun_red": {
-      "w": 16,
-      "h": 49,
-      "file": "ship_gun_red.png"
-    },
-    "ship_gun_red_destroyed": {
-      "w": 16,
-      "h": 49,
-      "file": "ship_gun_red_destroyed.png"
-    },
-    "ship_gun_red_hit": {
-      "w": 16,
-      "h": 49,
-      "file": "ship_gun_red_hit.png"
-    },
-    "ship_large_body": {
+    "player_2_t1": {
       "w": 122,
-      "h": 368,
-      "file": "ship_large_body.png"
+      "h": 160,
+      "file": "player_2_t1.png",
+      "group": "player",
+      "role": "Phantom",
+      "class": "Phantom",
+      "class_id": 2,
+      "tier": 1
     },
-    "ship_large_body_destroyed": {
-      "w": 122,
-      "h": 368,
-      "file": "ship_large_body_destroyed.png"
+    "player_2_t2": {
+      "w": 160,
+      "h": 158,
+      "file": "player_2_t2.png",
+      "group": "player",
+      "role": "Phantom",
+      "class": "Phantom",
+      "class_id": 2,
+      "tier": 2
     },
-    "ship_medium_body": {
-      "w": 62,
-      "h": 179,
-      "file": "ship_medium_body.png"
+    "player_2_t3": {
+      "w": 137,
+      "h": 160,
+      "file": "player_2_t3.png",
+      "group": "player",
+      "role": "Phantom",
+      "class": "Phantom",
+      "class_id": 2,
+      "tier": 3
     },
-    "ship_medium_body_b": {
-      "w": 62,
-      "h": 179,
-      "file": "ship_medium_body_b.png"
+    "player_2_t4": {
+      "w": 126,
+      "h": 160,
+      "file": "player_2_t4.png",
+      "group": "player",
+      "role": "Phantom",
+      "class": "Phantom",
+      "class_id": 2,
+      "tier": 4
     },
-    "ship_medium_body_b_destroyed": {
-      "w": 62,
-      "h": 179,
-      "file": "ship_medium_body_b_destroyed.png"
+    "player_2_t5": {
+      "w": 128,
+      "h": 160,
+      "file": "player_2_t5.png",
+      "group": "player",
+      "role": "Phantom",
+      "class": "Phantom",
+      "class_id": 2,
+      "tier": 5
     },
-    "ship_medium_body_destroyed": {
-      "w": 62,
-      "h": 179,
-      "file": "ship_medium_body_destroyed.png"
+    "enemy_0": {
+      "w": 128,
+      "h": 121,
+      "file": "enemy_0.png",
+      "group": "enemy",
+      "role": "scout",
+      "note": "crystal fleet: compact blue arrowhead, quick dart read"
     },
-    "ship_small_b_body": {
-      "w": 54,
-      "h": 105,
-      "file": "ship_small_b_body.png"
+    "enemy_1": {
+      "w": 86,
+      "h": 128,
+      "file": "enemy_1.png",
+      "group": "enemy",
+      "role": "fighter",
+      "note": "UFO fleet: slim organic fuselage with eye spots"
     },
-    "ship_small_body": {
-      "w": 54,
-      "h": 105,
-      "file": "ship_small_body.png"
+    "enemy_2": {
+      "w": 128,
+      "h": 176,
+      "file": "enemy_2.png",
+      "group": "enemy",
+      "role": "cruiser",
+      "note": "pirate fleet: broad armoured gunboat, heaviest silhouette"
     },
-    "ship_small_body_b_destroyed": {
-      "w": 54,
-      "h": 105,
-      "file": "ship_small_body_b_destroyed.png"
+    "boss_1": {
+      "w": 384,
+      "h": 227,
+      "file": "boss_1.png",
+      "group": "boss",
+      "role": "boss_1",
+      "note": "orange pirate-style mech"
     },
-    "ship_small_body_destroyed": {
-      "w": 54,
-      "h": 105,
-      "file": "ship_small_body_destroyed.png"
+    "boss_2": {
+      "w": 384,
+      "h": 194,
+      "file": "boss_2.png",
+      "group": "boss",
+      "role": "boss_2",
+      "note": "blue crystal X-wing formation"
+    },
+    "boss_3": {
+      "w": 356,
+      "h": 384,
+      "file": "boss_3.png",
+      "group": "boss",
+      "role": "boss_3",
+      "note": "orange/gold organic UFO with green orbs"
     }
   },
   "lasers": [
@@ -608,181 +647,30 @@
       "h": 134
     }
   ],
-  "stars": {
-    "file": "stars_bg.png",
-    "w": 2500,
-    "h": 1767,
-    "source": "Stars/StarsColored/GameStarsColored.png",
-    "source_w": 5000,
-    "source_h": 3533,
-    "source_bytes": 448387
-  },
-  "missiles": [
-    {
-      "file": "missile_green_01.png",
-      "name": "missile_green_01",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/green/01_misile_1_green.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_green_02.png",
-      "name": "missile_green_02",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/green/02_misile_1_green.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_green_03.png",
-      "name": "missile_green_03",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/green/03_misile_1_green.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_red_01.png",
-      "name": "missile_red_01",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/red_white/01_misile_1_red_white.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_red_02.png",
-      "name": "missile_red_02",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/red_white/02_misile_1_red_white.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_red_03.png",
-      "name": "missile_red_03",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/red_white/03_misile_1_red_white.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_yellow_01.png",
-      "name": "missile_yellow_01",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/yellow_white/01_misile_1_yellow_white.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_yellow_02.png",
-      "name": "missile_yellow_02",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/yellow_white/02_misile_1_yellow_white.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_yellow_03.png",
-      "name": "missile_yellow_03",
-      "w": 96,
-      "h": 33,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/yellow_white/03_misile_1_yellow_white.png",
-      "crop": [
-        0,
-        18,
-        602,
-        222
-      ]
-    },
-    {
-      "file": "missile_green_icon.png",
-      "name": "missile_green_icon",
-      "w": 96,
-      "h": 47,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/misile_icon_green.png"
-    },
-    {
-      "file": "missile_red_icon.png",
-      "name": "missile_red_icon",
-      "w": 96,
-      "h": 47,
-      "source": "Mega projectile pack/pngs/misiles/misile_one/misile_icon_red_white.png"
-    }
-  ],
-  "misc": [
-    {
-      "file": "shootzy_sprite.png",
-      "name": "shootzy_sprite",
-      "w": 32,
-      "h": 32,
-      "source": "shootzy/Sprite-0001.png"
-    },
-    {
-      "file": "shootzy_bullet.png",
-      "name": "shootzy_bullet",
-      "w": 32,
-      "h": 32,
-      "source": "shootzy/bullet01.png"
-    },
-    {
-      "file": "shootzy_weapon.png",
-      "name": "shootzy_weapon",
-      "w": 32,
-      "h": 32,
-      "source": "shootzy/weapon01.png"
-    }
-  ],
   "sources": [
-    "shipz/images/ship_*.png",
-    "shipz/images/sprites/ship_*.png",
-    "sprites_-_lasers_bullets_1_66v2.5/Laser Sprites/*.png",
-    "Stars/StarsColored/GameStarsColored.png",
-    "Mega projectile pack/pngs/misiles/misile_one/{green,red_white,yellow_white}/0{1,2,3}_misile_1_*.png",
-    "Mega projectile pack/pngs/misiles/misile_one/misile_icon_green.png",
-    "Mega projectile pack/pngs/misiles/misile_one/misile_icon_red_white.png",
-    "shootzy/Sprite-0001.png",
-    "shootzy/bullet01.png",
-    "shootzy/weapon01.png"
-  ]
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Spaceship-2d-game-sprites/PNG/Ship_01/Ship_LVL_{1..5}.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Spaceship-2d-game-sprites/PNG/Ship_02/Ship_LVL_{1..5}.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Spaceship-2d-game-sprites/PNG/Ship_03/Ship_LVL_{1..5}.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Enemy-spaceship-game-sprites/PNG/Ships/Ship_01.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Ufo-spaceship-game-sprites/PNG/Ships/Ship_03.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Pirate-spaceship-game-sprites/PNG/Ships/Ship_06.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Boss-spaceship-game-sprites/PNG/Boss_01/Boss_Full.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Boss-spaceship-game-sprites/PNG/Boss_02/Boss_Full.png",
+    "craftpix.net/craftpix-981156-space-shooter-game-kit/Boss-spaceship-game-sprites/PNG/Boss_03/Boss_Full.png",
+    "sprites_-_lasers_bullets_1_66v2.5/Laser Sprites/*.png"
+  ],
+  "licenses": {
+    "ships": {
+      "source": "CraftPix.net \u2014 Space Shooter Game Kit (craftpix-981156)",
+      "license": "CraftPix Premium/paid licence",
+      "url": "https://craftpix.net/file-licenses/",
+      "note": "Use in games allowed; source files may not be redistributed; no attribution required (courtesy credit: \"Space Shooter Game Kit by CraftPix.net\")."
+    },
+    "lasers": {
+      "source": "Wenrexa \u2014 Laser bullets (sprites_-_lasers_bullets_1_66v2.5)",
+      "license": "CC0 1.0 Universal",
+      "url": "https://wenrexa.itch.io/laser2020",
+      "note": "Optional credit: \"Laser bullets by Wenrexa (CC0 1.0)\". Missiles in-game are drawn from these laser sprites."
+    }
+  }
 }

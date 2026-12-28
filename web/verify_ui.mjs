@@ -62,6 +62,8 @@ function clockFmt(ms) {
   return m + ':' + (r < 10 ? '0' : '') + r
 }
 const pctOf = (frac) => (Math.round(clamp(Number(frac) || 0, 0, 1) * 1000) / 10) + '%'
+// UI-CONTRACT §6.4 hull tiers: TIER_RANKS [2,5,9,13] over the sum of upgrade ranks.
+const tierOfSum = (sum) => (sum >= 13 ? 5 : sum >= 9 ? 4 : sum >= 5 ? 3 : sum >= 2 ? 2 : 1)
 
 // Pick a Playwright install whose pinned Chromium revision is cached locally.
 function loadPlaywright() {
@@ -163,22 +165,32 @@ function patchSnapshot(b64, patch) {
 }
 
 // ── page helpers ────────────────────────────────────────────────────────────
+// Paths of the unlicensed kit that was removed (Mega projectile pack missiles,
+// shootzy misc, Stars/StarsColored, the old shipz hulls). The page must never
+// request them again; checkClean() fails if any request matches.
+const LEGACY_ASSET_RE = /\/assets\/(missiles|misc)\/|stars_bg\.png|ship_small_body|ship_small_b_body|ship_medium_body|ship_large_body|ship_gun_|ship_big_gun|missile_(green|red|yellow)_|shootzy_/
+const legacyRequests = (diag) => diag.requests.filter((u) => LEGACY_ASSET_RE.test(u))
+
 function attachDiagnostics(page, bag) {
   page.setDefaultTimeout(12000)
   page.on('console', (msg) => { if (msg.type() === 'error') bag.consoleErrors.push(msg.text()) })
   page.on('pageerror', (err) => bag.pageErrors.push(String(err)))
   page.on('response', (res) => { if (res.status() >= 400) bag.badResponses.push(`${res.status()} ${res.url()}`) })
   page.on('requestfailed', (req) => bag.badResponses.push(`FAILED ${req.url()} ${req.failure()?.errorText ?? ''}`))
-  page.on('request', (req) => { if (!ORIGIN_RE.test(req.url()) && !req.url().startsWith('data:')) bag.external.push(req.url()) })
+  page.on('request', (req) => {
+    bag.requests.push(req.url())
+    if (!ORIGIN_RE.test(req.url()) && !req.url().startsWith('data:')) bag.external.push(req.url())
+  })
 }
 
 function checkClean(label, diag) {
-  const clean = diag.consoleErrors.length === 0 && diag.pageErrors.length === 0 && diag.badResponses.length === 0 && diag.external.length === 0
+  const legacy = legacyRequests(diag)
+  const clean = diag.consoleErrors.length === 0 && diag.pageErrors.length === 0 && diag.badResponses.length === 0 && diag.external.length === 0 && legacy.length === 0
   const detail = clean ? '' : show({
     console: diag.consoleErrors.slice(0, 2), page: diag.pageErrors.slice(0, 2),
-    badResponses: diag.badResponses.slice(0, 2), external: diag.external.slice(0, 2)
+    badResponses: diag.badResponses.slice(0, 2), external: diag.external.slice(0, 2), legacyAssets: legacy.slice(0, 3)
   })
-  check(`${label}: clean (no console errors, page errors, failed/4xx requests or external requests)`, clean, detail)
+  check(`${label}: clean (no console/page errors, failed/4xx, external requests or removed-asset fetches)`, clean, detail)
 }
 
 let baseUrl = ''
@@ -208,7 +220,7 @@ async function waitAssets(page, timeout = 7000) {
 
 async function getPage(context) {
   const page = await context.newPage()
-  const diag = { consoleErrors: [], pageErrors: [], badResponses: [], external: [] }
+  const diag = { consoleErrors: [], pageErrors: [], badResponses: [], external: [], requests: [] }
   attachDiagnostics(page, diag)
   return { page, diag }
 }
@@ -454,19 +466,71 @@ try {
   browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
   console.log(`chromium ${browser.version()} (${chromium.name()}, headless)`)
 
+  // ── the kit is derived from the manifest + directory listings, so a rename
+  //    or a resurrected legacy file fails loudly instead of being skipped ────
+  const EXPECT_SHIPS = []
+  for (let c = 0; c < 3; c++) for (let t = 1; t <= 5; t++) EXPECT_SHIPS.push(`player_${c}_t${t}`)
+  EXPECT_SHIPS.push('enemy_0', 'enemy_1', 'enemy_2', 'boss_1', 'boss_2', 'boss_3')
+  const EXPECT_LASERS = Array.from({ length: 66 }, (_, i) => 'laser_' + String(i + 1).padStart(2, '0'))
+  const SCENE_LASERS = ['laser_02', 'laser_03', 'laser_07', 'laser_10', 'laser_14', 'laser_15', 'laser_37', 'laser_43', 'laser_64']
+  const SCENE_SPRITES = EXPECT_SHIPS.concat(SCENE_LASERS).sort()
+  const ASSET_URL = (n) => (n.startsWith('laser_') ? `assets/lasers/${n}.png` : `assets/ships/${n}.png`)
+  const WANT_ASSET_REQS = SCENE_SPRITES.map(ASSET_URL).sort()
+
+  const manifestRes = await fetch(`${baseUrl}/assets/manifest.json`)
+  const manifest = manifestRes.ok ? await manifestRes.json() : null
+  check('assets/manifest.json answers 200: 21 ships (15 craftpix tiers + 3 enemies + 3 bosses) + 66 Wenrexa lasers = 88 files', manifestRes.ok && !!manifest && manifest.counts.ships === 21 && manifest.counts.lasers === 66 && manifest.counts.files === 88, manifest ? show(manifest.counts) : 'missing')
+  check('manifest ships are exactly player_{0,1,2}_t1..t5, enemy_0..2, boss_1..3 with matching <key>.png files and dims', !!manifest && Object.keys(manifest.ships).sort().join() === EXPECT_SHIPS.slice().sort().join() && Object.keys(manifest.ships).every((k) => manifest.ships[k].file === k + '.png' && manifest.ships[k].w > 0 && manifest.ships[k].h > 0), manifest ? `${Object.keys(manifest.ships).length} ships` : '')
+  check('manifest lasers are laser_01..66 with dims; roles + licences (CraftPix ships, Wenrexa CC0 lasers); no missile/misc/stars keys', !!manifest && manifest.lasers.length === 66 && manifest.lasers.every((l, i) => l.name === EXPECT_LASERS[i] && l.file === EXPECT_LASERS[i] + '.png' && l.w > 0 && l.h > 0) && manifest.roles.players.length === 3 && manifest.roles.players.every((r, c) => r.join() === [1, 2, 3, 4, 5].map((t) => `player_${c}_t${t}`).join()) && manifest.roles.enemies.join() === 'enemy_0,enemy_1,enemy_2' && manifest.roles.bosses.join() === 'boss_1,boss_2,boss_3' && /CraftPix/i.test(manifest.licenses.ships.source) && /CraftPix/i.test(manifest.licenses.ships.license) && /CC0 1\.0/.test(manifest.licenses.lasers.license) && !('missiles' in manifest) && !('misc' in manifest) && !('stars' in manifest), manifest ? `${manifest.lasers.length} lasers` : '')
+  const dirList = async (path) => {
+    const res = await fetch(`${baseUrl}${path}`)
+    if (!res.ok) return null
+    const html = await res.text()
+    const names = []
+    const re = /<a href="([^"]+)">/g
+    let m2
+    while ((m2 = re.exec(html))) {
+      const n = decodeURIComponent(m2[1])
+      if (n.startsWith('..') || n.startsWith('/')) continue
+      names.push(n.replace(/\/$/, ''))
+    }
+    return names.sort()
+  }
+  const shipsOnDisk = await dirList('/assets/ships/')
+  const lasersOnDisk = await dirList('/assets/lasers/')
+  const assetsOnDisk = await dirList('/assets/')
+  check('assets/ships/ on disk is exactly the 21 expected PNGs (no old ship_*.png left behind)', !!shipsOnDisk && shipsOnDisk.join() === EXPECT_SHIPS.map((n) => n + '.png').sort().join(), shipsOnDisk ? `${shipsOnDisk.length} files` : 'no listing')
+  check('assets/lasers/ on disk is exactly laser_01.png … laser_66.png', !!lasersOnDisk && lasersOnDisk.join() === EXPECT_LASERS.map((n) => n + '.png').sort().join(), lasersOnDisk ? `${lasersOnDisk.length} files` : 'no listing')
+  check('assets/ holds only ships/, lasers/ and manifest.json (no missiles/, misc/, stars_bg.png)', !!assetsOnDisk && assetsOnDisk.join() === 'lasers,manifest.json,ships', show(assetsOnDisk))
+
   const files = [
     'index.html', 'style.css', 'content.js', 'scene.js', 'wasm_adapter.js', 'audio.js', 'game.js', 'voidlance.wasm',
-    'fonts/elv-pixels-10.ttf', 'fonts/elv-pixels-12.ttf', 'fonts/elv-pixels-14.ttf', 'fonts/elv-pixels-LICENSE.txt',
-    'assets/manifest.json', 'assets/ships/ship_small_body.png', 'assets/ships/ship_gun_green.png',
-    'assets/lasers/laser_15.png', 'assets/missiles/missile_green_01.png', 'assets/stars_bg.png'
-  ]
+    'favicon.svg', 'THIRD-PARTY-NOTICES.md', 'assets/manifest.json',
+    'fonts/departure-mono-regular.woff2', 'fonts/departure-mono-regular.otf', 'fonts/departure-mono-LICENSE.txt',
+    'fonts/elv-pixels-10.ttf', 'fonts/elv-pixels-12.ttf', 'fonts/elv-pixels-14.ttf', 'fonts/elv-pixels-LICENSE.txt'
+  ].concat(EXPECT_SHIPS.map((n) => 'assets/ships/' + n + '.png')).concat(EXPECT_LASERS.map((n) => 'assets/lasers/' + n + '.png'))
   let assetsOk = true
   for (const f of files) {
     let ok = false
     try { ok = (await fetch(`${baseUrl}/${f}`)).ok } catch { ok = false }
     if (!ok) { assetsOk = false; console.error(`missing asset: ${f}`) }
   }
-  check('every static asset answers 200', assetsOk, `${files.length} files`)
+  check('every file of the kit answers 200 (runtime + notices + favicon + 21 ships + 66 lasers + fonts)', assetsOk, `${files.length} files`)
+
+  const legacyPaths = [
+    'assets/missiles/', 'assets/missiles/missile_green_01.png', 'assets/missiles/missile_red_01.png',
+    'assets/misc/', 'assets/misc/shootzy_sprite.png', 'assets/misc/shootzy_bullet.png', 'assets/stars_bg.png',
+    'assets/ships/ship_small_body.png', 'assets/ships/ship_small_b_body.png', 'assets/ships/ship_medium_body.png',
+    'assets/ships/ship_large_body.png', 'assets/ships/ship_gun_green.png', 'assets/ships/ship_big_gun_dual.png'
+  ]
+  let goneOk = true
+  const goneDetail = []
+  for (const lp of legacyPaths) {
+    const res = await fetch(`${baseUrl}/${lp}`)
+    if (res.status !== 404) { goneOk = false; goneDetail.push(`${lp} → ${res.status}`) }
+  }
+  check('removed unlicensed assets are gone (13 legacy missile/misc/stars/ship_* paths answer 404)', goneOk, goneDetail.join(', ') || 'all 404')
+
   const wasmRes = await fetch(`${baseUrl}/voidlance.wasm`)
   const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer())
   check('voidlance.wasm is a wasm module (> 20 KB)', wasmBytes[0] === 0x00 && wasmBytes[1] === 0x61 && wasmBytes[2] === 0x73 && wasmBytes[3] === 0x6d && wasmBytes.length > 20000, `${wasmBytes.length} bytes`)
@@ -476,6 +540,18 @@ try {
   const runtimeSrc = ['index.html', 'style.css', 'content.js', 'scene.js', 'wasm_adapter.js', 'audio.js', 'game.js']
     .map((f) => readFileSync(join(webDir, f), 'utf8')).join('\n')
   check('runtime files reference no remote URLs', !/https?:\/\//i.test(runtimeSrc))
+  check('runtime sources never mention the removed missile/misc/stars/old ship_* assets', !LEGACY_ASSET_RE.test(runtimeSrc) && !/missiles\/|stars_bg|shootzy|ship_small_body|ship_gun_|ship_medium_body|ship_big_gun/.test(runtimeSrc))
+  const cardSprites = ['player_0_t1', 'player_1_t1', 'player_2_t1'].map((n) => `assets/ships/${n}.png`)
+  check('index.html ship cards point at the craftpix player_{0,1,2}_t1.png sprites (one <img class="ship-sprite"> each)', cardSprites.every((c) => indexHtml.includes(`<img class="ship-sprite" src="${c}"`)), cardSprites.join(', '))
+  const faviconRes = await fetch(`${baseUrl}/favicon.svg`)
+  const faviconSvg = faviconRes.ok ? await faviconRes.text() : ''
+  check('favicon.svg is linked from index.html and is an svg', /<link rel="icon"[^>]*href="favicon\.svg"/.test(indexHtml) && faviconRes.ok && /<svg[\s>]/.test(faviconSvg), `${faviconSvg.length} bytes`)
+  const noticesRes = await fetch(`${baseUrl}/THIRD-PARTY-NOTICES.md`)
+  const notices = noticesRes.ok ? await noticesRes.text() : ''
+  check('THIRD-PARTY-NOTICES.md credits CraftPix ships, Wenrexa (CC0) lasers, Departure Mono (OFL), Elv Pixels and lists the removed packs', noticesRes.ok && /CraftPix/.test(notices) && /Wenrexa/.test(notices) && /CC0 1\.0/.test(notices) && /Departure Mono/.test(notices) && /SIL Open Font License/.test(notices) && /Elv Pixels/.test(notices) && /Mega projectile pack/.test(notices) && /shootzy/.test(notices) && /Stars\/StarsColored/.test(notices), `${notices.length} bytes`)
+  const depLic = await (await fetch(`${baseUrl}/fonts/departure-mono-LICENSE.txt`)).text()
+  const elvLic = await (await fetch(`${baseUrl}/fonts/elv-pixels-LICENSE.txt`)).text()
+  check('font licences ship: departure-mono-LICENSE.txt (SIL OFL 1.1) + elv-pixels-LICENSE.txt (ElvGames credit terms)', /SIL Open Font License/i.test(depLic) && depLic.length > 500 && /ElvGames/i.test(elvLic) && /Credits/i.test(elvLic), `${depLic.length} + ${elvLic.length} bytes`)
 
   // ═══════════════════════════════════════════════════════════════════════
   // 2. fresh boot — title DOM, adapter shape, scene
@@ -518,8 +594,35 @@ try {
   const tm = d.title.metas
   check('meta shop: 7 rows all poor/disabled at 0 credits, BUY labels, costs 40,40,60,40,50,50,40', tm.length === 7 && tm.every((m) => m.poor && m.disabled && !m.maxed && m.label === 'BUY' && m.pipsOn === 0) && tm.map((m) => m.cost).join() === '40,40,60,40,50,50,40' && tm.map((m) => m.pipsMax).join() === '5,5,5,5,5,3,4', show(tm.map((m) => m.cost)))
   check('meta shop copy comes from content.js', tm[0].name === 'REINFORCED FRAME' && tm[0].desc === '+10 STARTING HULL' && tm[4].name === 'SCAVENGER' && tm[4].desc === '+10% CREDITS' && tm[6].name === 'HEAD START' && tm[6].desc === '+8% XP GAIN', `${tm[0].name} / ${tm[6].name}`)
-  check('scene mounted: dpr 1, all assets loaded ok, camera inside the attract drift', sc.mounted === true && sc.dpr === 1 && sc.scale === 1 && Object.values(sc.assets).length >= 38 && Object.values(sc.assets).every((v) => v === 'ok') && sc.camera.x >= 0 && sc.camera.x <= 320 && sc.camera.y >= 0 && sc.camera.y <= 180, `${Object.keys(sc.assets).length} assets, cam ${sc.camera.x.toFixed(0)},${sc.camera.y.toFixed(0)}`)
-  check('fonts loaded: ElvPx10 / ElvPx12 / ElvPx14', await page.evaluate(() => document.fonts.check('30px ElvPx10') && document.fonts.check('14px ElvPx12') && document.fonts.check('14px ElvPx14')))
+  const haveAssets = Object.keys(sc.assets).sort()
+  check('scene mounted: dpr 1, exactly the 30 craftpix/laser sprites loaded (21 ships + 9 lasers), all ok, camera inside the attract drift', sc.mounted === true && sc.dpr === 1 && sc.scale === 1 && haveAssets.length === 30 && haveAssets.join() === SCENE_SPRITES.join() && Object.values(sc.assets).every((v) => v === 'ok') && sc.camera.x >= 0 && sc.camera.x <= 320 && sc.camera.y >= 0 && sc.camera.y <= 180, `${haveAssets.length} assets, cam ${sc.camera.x.toFixed(0)},${sc.camera.y.toFixed(0)}`)
+  check('fonts loaded: Departure Mono (UI) + ElvPx10 / ElvPx12 / ElvPx14 (display)', await page.evaluate(() => document.fonts.check('12px "Departure Mono"') && document.fonts.check('30px ElvPx10') && document.fonts.check('14px ElvPx12') && document.fonts.check('14px ElvPx14')))
+  check('reskin: body copy is set in Departure Mono (var(--font-ui))', await page.evaluate(() => /Departure Mono/.test(getComputedStyle(document.body).fontFamily)))
+  const cardArt = await page.evaluate(() => [0, 1, 2].map((i) => {
+    const img = document.querySelector('#ship-' + i + ' img.ship-sprite')
+    if (!img) return null
+    const rr = img.getBoundingClientRect()
+    return { src: img.getAttribute('src'), ok: img.complete && img.naturalWidth > 0, w: img.naturalWidth, h: img.naturalHeight, shown: rr.width > 10 && rr.height > 10 }
+  }))
+  check('title ship cards load the craftpix player_{0,1,2}_t1.png sprites (decoded and drawn)', cardArt.every((a, i) => a && a.src === `assets/ships/player_${i}_t1.png` && a.ok && a.w > 50 && a.h > 50 && a.shown), show(cardArt.map((a) => a && `${a.src} ${a.w}×${a.h}`)))
+  const colo = await page.evaluate(() => {
+    const el = document.getElementById('title-colophon')
+    if (!el) return null
+    const p = el.closest('.title-colophon') || el
+    const rr = p.getBoundingClientRect()
+    const bt = document.getElementById('btn-start').getBoundingClientRect()
+    const snd = document.getElementById('sound-toggle').getBoundingClientRect()
+    const cs = getComputedStyle(el)
+    return {
+      text: el.textContent, content: window.VL_CONTENT.titleScreen.creditsLine,
+      visible: cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity) > 0,
+      belowStart: rr.top >= bt.bottom + 4, gap: Math.round(rr.top - bt.bottom),
+      clearOfSound: rr.right <= snd.left + 1, inStage: rr.left >= 0 && rr.right <= 1280 && rr.bottom <= 720,
+      rect: { x: Math.round(rr.left), y: Math.round(rr.top), w: Math.round(rr.width), h: Math.round(rr.height) }
+    }
+  })
+  check('title colophon: #title-colophon visible, text = content.creditsLine, credits CRAFTPIX / WENREXA (CC0) / ELVGAMES / DEPARTURE MONO', !!colo && colo.visible && colo.text === colo.content && /CRAFTPIX/.test(colo.text) && /WENREXA/.test(colo.text) && /ELVGAMES/.test(colo.text) && /DEPARTURE MONO/.test(colo.text), colo ? colo.text : 'missing')
+  check('colophon sits below START RUN, ends before the sound toggle and stays inside the stage', !!colo && colo.belowStart && colo.clearOfSound && colo.inStage, colo ? `gap ${colo.gap}px, ${colo.rect.w}×${colo.rect.h} @ ${colo.rect.x},${colo.rect.y}` : '')
   const rects0 = await rectsOf(page)
   check('layout: stage is 1280×720 at the 1280×720 viewport, viewport not compact', near(rects0.stage.w, 1280, 1) && near(rects0.stage.h, 720, 1) && near(rects0.canvas.w, 1280, 1) && near(rects0.canvas.h, 720, 1) && d.compact === false, `${rects0.stage.w.toFixed(0)}×${rects0.stage.h.toFixed(0)}`)
   check('canvas backing store is 1280×720 at DPR 1', sc.dpr === 1 && (await page.evaluate(() => document.getElementById('game-canvas').width === 1280 && document.getElementById('game-canvas').height === 720)))
@@ -530,6 +633,29 @@ try {
   const a0 = await audioStateOf(page)
   check('audio layer present, locked until a gesture, 18 hooks supported', a0.available && a0.kind === 'synth' && a0.unlocked === false && a0.muted === false && a0.unlocked === false && HOOKS.every((h) => true) && (await page.evaluate((hooks) => hooks.every((h) => window.VoidLanceAudio.supports(h)) && !window.VoidLanceAudio.supports('nope'), HOOKS)) && a0.hooks === HOOKS.length, show({ hooks: a0.hooks, unlocked: a0.unlocked }))
   check('sound toggle defaults to SOUND ON', d.sound.label === 'SOUND ON' && d.sound.muted === false && d.sound.pressed === 'true' && d.sound.aria === 'Sound on. Press M to mute.', show(d.sound))
+  // ── reskin: craftpix tier API (UI-CONTRACT §6.4) ─────────────────────────
+  const tierInfo = await page.evaluate(() => {
+    const S = window.VoidLanceScene && window.VoidLanceScene.SHIPS
+    if (!S || typeof S.tierForState !== 'function' || typeof S.playerSprite !== 'function' || typeof S.enemySprite !== 'function') return null
+    const mk = (sum) => { const u = new Array(10).fill(0); let left = sum; for (let i = 0; i < 10 && left > 0; i++) { const v = Math.min(left, 4); u[i] = v; left -= v } return { upgrades: u } }
+    const sums = [0, 1, 2, 4, 5, 8, 9, 12, 13, 20]
+    return {
+      ranks: S.tierRanks,
+      tiers: sums.map((n) => S.tierForState(mk(n))),
+      names: [0, 1, 2].map((c) => [1, 2, 3, 4, 5].map((t) => S.playerSprite(c, t))),
+      clamp: [S.playerSprite(0, 0), S.playerSprite(2, 9), S.playerSprite(-1, 99)],
+      empty: S.tierForState({ upgrades: [] }),
+      nil: S.tierForState(null),
+      enemy: [S.enemySprite(0, 1), S.enemySprite(1, 1), S.enemySprite(2, 1), S.enemySprite(3, 1), S.enemySprite(3, 2), S.enemySprite(3, 3)],
+      attract: (S.attract || []).map((a) => a.key),
+      loaded: Object.keys(window.VoidLanceScene.info().assets)
+    }
+  })
+  check('reskin: SHIPS.tierRanks [2,5,9,13] map upgrade-rank sums to hull tiers 1..5 (0/1→t1, 2/4→t2, 5/8→t3, 9/12→t4, 13/20→t5)', !!tierInfo && tierInfo.ranks.join() === '2,5,9,13' && tierInfo.tiers.join() === '1,1,2,2,3,3,4,4,5,5', tierInfo ? tierInfo.tiers.join(',') : 'SHIPS tier API missing')
+  check('reskin: playerSprite(c,t) names all 15 craftpix tiers, clamps out-of-range input, all 15 are loaded', !!tierInfo && tierInfo.names.every((row, c) => row.join() === [1, 2, 3, 4, 5].map((t) => `player_${c}_t${t}`).join()) && tierInfo.clamp.join() === 'player_0_t1,player_2_t5,player_0_t5' && tierInfo.empty === 1 && tierInfo.nil === 1 && tierInfo.names.every((row) => row.every((n) => tierInfo.loaded.indexOf(n) >= 0)), tierInfo ? show(tierInfo.clamp) : '')
+  check('reskin: enemySprite maps kinds 0..2 → enemy_0..2 and kind 3 → boss_{sector}; attract cast sprites are loaded', !!tierInfo && tierInfo.enemy.join() === 'enemy_0,enemy_1,enemy_2,boss_1,boss_2,boss_3' && tierInfo.attract.join() === 'player_0_t2,player_2_t1,enemy_1' && tierInfo.attract.every((n) => tierInfo.loaded.indexOf(n) >= 0), tierInfo ? tierInfo.enemy.join(',') : '')
+  const freshAssetReqs = Array.from(new Set(fresh.diag.requests.map((u) => u.replace(baseUrl + '/', '')).filter((p) => p.startsWith('assets/')))).sort()
+  check('fresh title requests exactly the 30 scene sprites and no other asset (no missiles/misc/stars, no stale sprite)', freshAssetReqs.join() === WANT_ASSET_REQS.join() && legacyRequests(fresh.diag).length === 0, `${freshAssetReqs.length} asset requests`)
   checkClean('fresh boot', fresh.diag)
   await fresh.context.close()
 
@@ -1129,7 +1255,11 @@ try {
     check('?dev=combat: entities include player, enemies, friendly bullets, enemy bullets, xp orbs', (kinds[0] || 0) === 1 && (kinds[3] || 0) >= 1 && (kinds[1] || 0) >= 1 && (kinds[2] || 0) >= 1 && (kinds[4] || 0) >= 1, show(kinds))
     check('?dev=combat: HUD matches snapshot (kills, credits, time)', d.hudVisible && d.stageMode === '1' && d.run.kills === commas(s.kills) && d.run.credits === commas(s.creditsEarned) && (d.run.time === clockFmt(s.runTimeMs) || d.run.time === clockFmt(s.runTimeMs + 1000)) && d.run.levelNum === 'LV ' + s.level, `${d.run.kills} kills, ${d.run.time}`)
     const c0 = await canvasStats(page)
-    check('?dev=combat: arena drawn with player and enemy pixels', c0.cyan > 40 && c0.ember > 20, `cyan=${c0.cyan} ember=${c0.ember}`)
+    check('?dev=combat: arena drawn with the new sprites (non-blank canvas, player + enemy pixels)', c0.nonblank > 2000 && c0.cyan > 40 && c0.ember > 20, `nonblank=${c0.nonblank} cyan=${c0.cyan} ember=${c0.ember}`)
+    const cReqs = Array.from(new Set(pg.diag.requests.map((u) => u.replace(baseUrl + '/', '')).filter((p) => p.startsWith('assets/')))).sort()
+    check('?dev=combat: no requests for missiles/misc/stars; only the 30 craftpix + laser sprites are fetched', legacyRequests(pg.diag).length === 0 && cReqs.join() === WANT_ASSET_REQS.join(), `${cReqs.length} asset requests, legacy ${legacyRequests(pg.diag).length}`)
+    const tierC = await page.evaluate(() => { const S = window.VoidLanceScene.SHIPS; const st = window.__voidlance.getState(); const t = S.tierForState(st); return { t, key: S.playerSprite(st.shipClass, t), sum: st.upgrades.reduce((a, b) => a + b, 0), loaded: !!window.VoidLanceScene.info().assets[S.playerSprite(st.shipClass, t)] } })
+    check('?dev=combat: a fresh run (0 upgrade ranks) draws tier 1 — player_0_t1', tierC.sum === 0 && tierC.t === 1 && tierC.key === 'player_0_t1' && tierC.loaded, show(tierC))
     await shot(page, 'dev-combat.png')
     const run0 = s.runTimeMs
     await sleep(600)
@@ -1168,7 +1298,11 @@ try {
     })
     check('?dev=boss: CSS swaps the wave bar for the boss block', waveHidden.wave === 'none' && waveHidden.bossBlock !== 'none', show(waveHidden))
     const c0 = await canvasStats(page)
-    check('?dev=boss: boss drawn on the canvas (ember pixels, non-blank)', c0.ember > 60 && c0.nonblank > 2000, `ember=${c0.ember}`)
+    check('?dev=boss: boss fight drawn on the canvas with the new sprites (ember pixels, non-blank)', c0.ember > 60 && c0.nonblank > 2000 && c0.cyan > 20, `ember=${c0.ember} cyan=${c0.cyan}`)
+    const bReqs = pg.diag.requests.map((u) => u.replace(baseUrl + '/', ''))
+    check('?dev=boss: no requests for missiles/misc/stars; boss_1.png is fetched and every asset request is one of the 30 kit sprites', legacyRequests(pg.diag).length === 0 && bReqs.includes('assets/ships/boss_1.png') && bReqs.filter((p) => p.startsWith('assets/')).every((p) => WANT_ASSET_REQS.indexOf(p) >= 0), `legacy ${legacyRequests(pg.diag).length}, boss_1=${bReqs.includes('assets/ships/boss_1.png')}`)
+    const tierB = await page.evaluate(() => { const S = window.VoidLanceScene.SHIPS; const st = window.__voidlance.getState(); const t = S.tierForState(st); const key = S.playerSprite(st.shipClass, t); return { t, key, sum: st.upgrades.reduce((a, b) => a + b, 0), loaded: !!window.VoidLanceScene.info().assets[key] } })
+    check('?dev=boss: the hull tier follows the upgrade ranks picked so far (tierForState → t2 player_0_t2)', tierB.sum >= 2 && tierB.sum < 5 && tierB.t === 2 && tierB.t === tierOfSum(tierB.sum) && tierB.key === 'player_0_t2' && tierB.loaded, show(tierB))
     await shot(page, 'dev-boss.png')
     const run0 = s.runTimeMs
     await sleep(450)
@@ -1228,6 +1362,10 @@ try {
     check('?dev=victory stats match lastRun', d.summary.sector === '3 / 3' && d.summary.time === clockFmt(s.lastRun.timeMs) && d.summary.level === String(s.lastRun.level) && d.summary.kills === commas(s.lastRun.kills) && d.summary.credits === '+' + commas(s.lastRun.credits) && d.summary.bosses === '3', show({ time: d.summary.time, credits: d.summary.credits }))
     const evs = await audioEventsOf(page)
     check('?dev=victory: victory + bossDown hooks received from the drained events', evs.includes('victory') && evs.includes('bossDown'), [...new Set(evs)].join(','))
+    const tierV = await page.evaluate(() => { const S = window.VoidLanceScene.SHIPS; const st = window.__voidlance.getState(); const t = S.tierForState(st); const key = S.playerSprite(st.shipClass, t); return { t, key, sum: st.upgrades.reduce((a, b) => a + b, 0), loaded: !!window.VoidLanceScene.info().assets[key] } })
+    check('?dev=victory: a full run of upgrades advances the hull tier (sum ≥ 9 → tier 4+, player_0_t4 in the field)', tierV.sum >= 9 && tierV.t === tierOfSum(tierV.sum) && tierV.t >= 4 && tierV.key === 'player_0_t' + tierV.t && tierV.loaded, show(tierV))
+    const vLegacy = legacyRequests(pg.diag)
+    check('?dev=victory: the victory run fetched no missiles/misc/stars assets', vLegacy.length === 0, vLegacy.slice(0, 3).join(',') || 'none')
     await shot(page, 'dev-victory.png')
     r = await rectsOf(page)
     await page.mouse.click(r.btnToTitle.cx, r.btnToTitle.cy)

@@ -855,7 +855,7 @@
     // fonts are local; wait briefly so the first painted frame has them
     try {
       if (document.fonts && document.fonts.load) {
-        await Promise.all(['30px ElvPx10', '14px ElvPx12', '14px ElvPx14'].map((f) => document.fonts.load(f).catch(() => null)))
+        await Promise.all(['12px "Departure Mono"', '30px ElvPx10', '14px ElvPx12', '14px ElvPx14'].map((f) => document.fonts.load(f).catch(() => null)))
       }
     } catch (err) { /* system fallback is fine */ }
 

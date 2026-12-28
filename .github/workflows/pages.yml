@@ -22,6 +22,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch licensed ship sprites (private assets repo)
+        env:
+          ASSETS_DEPLOY_KEY: ${{ secrets.ASSETS_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$ASSETS_DEPLOY_KEY" > ~/.ssh/vl_assets
+          chmod 600 ~/.ssh/vl_assets
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+          GIT_SSH_COMMAND="ssh -i ~/.ssh/vl_assets -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git clone --depth 1 git@github.com:MikeCase/voidlance-assets.git /tmp/vl-assets
+          mkdir -p web/assets/ships
+          cp /tmp/vl-assets/ships/*.png web/assets/ships/
+          count=$(ls web/assets/ships/*.png | wc -l)
+          echo "ship sprites placed: $count"
+          test "$count" -eq 21
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

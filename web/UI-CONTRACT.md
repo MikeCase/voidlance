@@ -68,7 +68,8 @@ web/
                     elv-pixels-10/12/14.ttf + elv-pixels-LICENSE.txt — display face (12/14 stay
                     registered only because game.js force-loads them and verify_ui checks them)
   UI-CONTRACT.md    this file
-  assets/           Lane B kit (ships/, lasers/, missiles/ — see §6.4)
+  assets/           Lane B kit: ships/ (craftpix space ships) + lasers/ (CC0 laser pack);
+                    no missiles/, misc/ or stars_bg.png any more (see §6.4)
   wasm_adapter.js   Lane D
   audio.js          Lane D
   game.js           Lane D
@@ -120,7 +121,7 @@ Notes:
 
 ## 4. DOM reference
 
-Every id below exists in `index.html` with that exact spelling (172 ids).
+Every id below exists in `index.html` with that exact spelling (173 ids).
 "Set" = what `game.js` writes; classes toggled are marked `«class»`.
 
 ### 4.1 Stage
@@ -203,6 +204,7 @@ Left column (over the attract scene):
 |---|---|
 | `title-kicker` | `VL_CONTENT.titleScreen.kicker` (default in HTML) |
 | `title-alpha` | `span.alpha-tag` — the gold **ALPHA** stamp beside the kicker. Static: text = `VL_CONTENT.titleScreen.alpha` (`ALPHA`), `title` attribute = `titleScreen.alphaNote`. `game.js` does not need to touch it (it is a sibling of `#title-kicker`, not a child, so `setText` on the kicker cannot wipe it). |
+| `title-colophon` | one-line attribution footer at the bottom of the title overlay (`p.title-colophon`, 11 px ink-faint, spans left of the sound toggle): `ART CRAFTPIX · LASERS WENREXA (CC0) · FONTS DEPARTURE MONO (OFL) / ELV PIXELS BY ELVGAMES`. Static: text = `VL_CONTENT.titleScreen.creditsLine`; `game.js` does not need to touch it. Sits 16 px below the START button and ends before the sound toggle (reserved `right: 168px`). |
 | `title-logo` | `h1` wrapper (`aria-label="VoidLance"`) holding the two logo spans; static |
 | `title-logo-top`, `title-logo-bottom` | `VOID` / `LANCE` (static) |
 | `title-tagline` | `VL_CONTENT.titleScreen.tagline` (contains `\n`; element is `white-space: pre-line`) |
@@ -248,7 +250,7 @@ Per card `N` (0..2):
 Ship table source: `constants.ships[i]` (`hull, shield, speedPct, dmgPct, firePct`)
 and `unlockCost ∈ {0, 250, 600}` (fallback if `constants` is not ready yet:
 `[{hull:80,shield:40,speedPct:100,dmgPct:100},{hull:130,shield:60,speedPct:86,dmgPct:120},{hull:65,shield:35,speedPct:124,dmgPct:100}]`).
-Card art is static HTML (`assets/ships/ship_*.png`); no JS needed.
+Card art is static HTML: one sprite per card — `assets/ships/player_0_t1.png` (Interceptor), `player_1_t1.png` (Juggernaut), `player_2_t1.png` (Phantom). No JS needed.
 
 Card click → `CMD_SELECT_SHIP` (5), `a = N`. Per `web/README.md` that is also
 the unlock path: unlocked → selects; locked and `credits >= unlockCost` →
@@ -360,7 +362,7 @@ only strictly required if you retune copy. Builders:
 | `hud.*` | `hull`, `shield`, `dash`, `dashReady`, `dashCooling(ms)`, `sector(s,total)`, `phaseWave`, `phaseBoss`, `kills`, `credits`, `time`, `level(lv)`, `reroll(n)`, `bossPct(frac)` |
 | `keys[]`, `keyHints()` | `[{k:'WASD',t:'MOVE'},…]`; `keyHints()` joins the actions with ` · ` |
 | `sound.*` | `on`, `off`, `ariaOn`, `ariaOff` |
-| `titleScreen.*` | `kicker`, `alpha`, `alphaNote`, `tagline` (`\n`), `note`, `start`, `startSub`, `shipTitle`, `refitTitle`, `refitSub`, `fastest(ms)`, `bestSector(sector,total)`, `record{…}` |
+| `titleScreen.*` | `kicker`, `alpha`, `alphaNote`, `creditsLine`, `tagline` (`\n`), `note`, `start`, `startSub`, `shipTitle`, `refitTitle`, `refitSub`, `fastest(ms)`, `bestSector(sector,total)`, `record{…}` |
 | `buttons.*` | `select`, `selected`, `unlock(cost)`, `buy`, `maxed`, `start`, `resume`, `abandon`, `retry`, `runAgain`, `toTitle` |
 | `levelup.*` | `kicker(level)`, `title`, `pending(n)`, `reroll`, `rerollOut`, `rerollLeft(n)`, `hotkey(slot)`, `newTag`, `take` |
 | `pause.*` | `kicker`, `title`, `resume`, `abandon`, `note` |
@@ -437,65 +439,115 @@ VoidLanceScene.info()                    // diagnostics for verify_ui.mjs (see b
 - `state.mode` (`0` title → attract scene; `1`/`2` run → player drawn; `3`/`4` →
   no player ship, world keeps rendering behind the summary; `state` can be
   absent → treated as mode 0).
-- `state.upgrades[0]` (Twin Cannon → extra side gun pods on the player hull),
-  `state.upgrades[5]` (Rear Turret → rear-facing guns), `state.upgrades[4]`
-  (Missile Rack → no hull change; missiles come from entities).
+- `state.upgrades` → **player hull tier**: the sum of all ten upgrade ranks picks
+  the sprite `player_{state.shipClass}_t1..t5` (thresholds below) and nudges
+  the drawn length up 3.5 % per tier. No individual upgrade paints gun pods any
+  more — the tier art carries the growth.
+- `state.sector` → **boss sprite**: `boss_1` in sector 1, `boss_2` in sector 2,
+  `boss_3` in sector 3 (`enemySprite(3, sector)`; the HUD boss names in
+  `content.js` are unchanged).
 - `state.player.invulnMs` (blink), `state.player.shield` (bubble when > 0).
-- `state.sector` (boss name is HUD-only; no effect in canvas).
 - `entities.list[]`: `kind` 0 player (`subtype` = ship 0..2, `flags` bit0 =
   invuln/dash), 1 player bullet (`subtype` 0 pulse / 1 spread / 2 rear),
   2 enemy bullet (`subtype` 0 laser / 1 radial plasma / 2 missile / 3 boss
   orb), 3 enemy (`subtype` 0 scout / 1 fighter / 2 cruiser / 3 boss, `flags`
-  bit0 hit flash, bit1 elite — reserved, currently unused by Lane A per
-  README.md, the renderer still draws a bracket + 12 % scale if set —
-  bit2 boss phase 2), 4 xp orb (`subtype` 0 small /
+  bit0 hit flash (white silhouette over the hull), bit1 elite — reserved,
+  currently unused by Lane A per README.md, the renderer still draws a bracket
+  + 12 % scale if set — bit2 boss phase 2), 4 xp orb (`subtype` 0 small /
   1 large), 5 player missile (subtype 0). `vx/vy` (px per tick) give heading
   and thruster orientation; `hpPct/hp/maxHp` are not used for drawing.
 - `events[]` — see the table below.
 
 ### 6.4 Assets (all under `web/assets/`, loaded lazily by `scene.js`)
 
-`scene.js` requests these 38 files by name; everything else in the kit is
-unused by the canvas (and by `index.html`, except three ship sprites in the
-ship-card art).
+The kit is now **craftpix space ships + the CC0 laser pack only**. `scene.js`
+requests **30 files**: 21 in `assets/ships/` + 9 in `assets/lasers/`
+(`laser_02, 03, 07, 10, 14, 15, 37, 43, 64`). Nothing under `assets/missiles/`,
+`assets/misc/` or `assets/stars_bg.png` exists or is requested any more (licence
+audit); missiles are drawn from laser sprites.
+
+**Ships** — one sprite per ship, drawn **nose up**, centred on the sim position
+and rotated to the heading (rotation 0 = facing up; player faces its aim,
+enemies face travel/aim exactly as the old hulls did). Sizes are targets in
+world px for the sprite's **length along the facing axis** (`len`, height),
+except the wide bosses which use their **long axis** (`max`). Width follows the
+sprite's aspect; players are width-capped at 74 px so wide flyer tiers don't
+spill across the lane.
+
+| Role | Sprite(s) | Draw size | Notes |
+|---|---|---|---|
+| Player Interceptor (class 0) | `ships/player_0_t1..t5` | len 60 px at t1 (+3.5 %/tier → 68 at t5), width ≤ 74 | blue flyer; wide at t1–t3, needle at t5 |
+| Player Juggernaut (class 1) | `ships/player_1_t1..t5` | len 66 px at t1 → 75 at t5, width ≤ 74 | red, heaviest read |
+| Player Phantom (class 2) | `ships/player_2_t1..t5` | len 57 px at t1 → 65 at t5 | gold, slim dart |
+| Enemy Scout (0) | `ships/enemy_0` | len 44 px | crystal arrowhead |
+| Enemy Fighter (1) | `ships/enemy_1` | len 58 px | slim UFO fuselage |
+| Enemy Cruiser (2) | `ships/enemy_2` | len 86 px | pirate gunboat; +12 % and a rotating bracket when `flags` bit1 (elite) |
+| Boss (3) | `ships/boss_1` (sector 1), `boss_2` (sector 2), `boss_3` (sector 3) | long axis 148 px (boss_1 ≈ 148×88, boss_2 ≈ 148×75, boss_3 ≈ 137×148) | rotating target brackets sized to the hull; brighter + wider when `flags` bit2 (phase 2) |
+| Attract cast (mode 0) | `player_0_t2` (64 px), `player_2_t1` (58 px), `enemy_1` (56 px) | as listed | same drift paths as before |
+
+**Player tier thresholds** — `tier = 1`, then `+1` for each threshold the **sum
+of `state.upgrades[0..9]`** reaches: `TIER_RANKS = [2, 5, 9, 13]`, i.e.
+ranks 0–1 → `t1`, 2–4 → `t2`, 5–8 → `t3`, 9–12 → `t4`, 13+ → `t5`
+(`VoidLanceScene.SHIPS.tierRanks`, `tierForState(state)`, `playerSprite(cls,tier)`).
+
+**No guns, no WRECKS, no `_hit` / `_destroyed` sprites.** The old hull+gun
+composite (`SHIPS.player[].guns`, `playerGuns()`, `WRECKS`, `*_hit` gun swaps)
+is gone. What replaces the feedback:
+
+- *Hostile read:* every enemy gets a soft ember ground glow **and an ember rim**
+  — the sprite's silhouette baked flat `#ff5a33` and drawn additively at 107.5 %
+  behind the hull (this is what makes the blue crystal scout read hostile next
+  to the blue Interceptor). The player instead has a cyan ground glow and the
+  shield bubble. Sprites keep their own colours (no faction tint).
+- *Hit flash:* `flags` bit0 draws a flat-white silhouette composited over the
+  hull at 80 % (`TINT.flash`).
+- *Kills / death:* explosion particles (dots, sparks, shards, smoke, rings) as
+  before **plus a charred hull** — the ship's own sprite baked dark/desaturated
+  (`TINT.char`) and spawned as a drifting, slowly spinning, shrinking wreck
+  particle for cruisers (950 ms), bosses (1500 ms) and the player on DEATH
+  (1200 ms). No wreck lookup table, no destroyed-ship art.
+- *Dash:* after-image ghosts are the player's current tier sprite drawn
+  additively at 40 % fading over 210 ms.
+- *Engine bloom* sits behind the hull at 42–46 % of its drawn length
+  (cyan for the player, ember for enemies).
+
+**Projectiles** (all laser sprites, additive, head at +X, rotated to the
+travel angle):
 
 | Role | Sprite(s) | Draw notes |
 |---|---|---|
-| Player Interceptor (ship 0) | `ships/ship_small_body` + `ship_gun_green` | 0.60× native (≈33×63 px), gun at (0.50, 0.36), cyan tint |
-| Player Juggernaut (ship 1) | `ships/ship_medium_body` + `ship_gun_huge` (0.50, 0.30) + `ship_gun_dual_gray` (0.50, 0.52) | 0.54× (≈33×97 px) |
-| Player Phantom (ship 2) | `ships/ship_small_b_body` + `ship_gun_gray` (0.50, 0.35) | 0.60× |
-| Enemy Scout (0) | `ships/ship_small_body`, no gun | 0.41× (22 px wide), ember tint |
-| Enemy Fighter (1) | `ships/ship_medium_body_b` + `ship_gun_red` (0.50, 0.34) | 0.42× (26 px) |
-| Enemy Cruiser (2) | `ships/ship_medium_body` + `ship_gun_dual_green` (0.50, 0.32) + `ship_gun_red` (0.50, 0.56) | 0.68× (42 px); +12 % and a rotating bracket when `flags` bit1 (elite) |
-| Boss (3) | `ships/ship_large_body` + `ship_gun_huge` (0.50, 0.28) + `ship_big_gun_dual` (0.50, 0.50) + `ship_gun_dual_gray` (0.50, 0.76) | 0.62× (≈76×228 px); rotating target brackets, brighter when `flags` bit2 (phase 2) |
-| Wrecks | `ship_medium_body_destroyed`, `ship_large_body_destroyed`, `ship_gun_huge_destroyed`, `ship_big_gun_dual_destroyed` | spawned on KILL of a cruiser / boss |
-| Hit flash | `*_hit` gun variants + a baked white hull silhouette | drawn when enemy `flags` bit0 |
-| Player bullet 0 pulse | `lasers/laser_15` | 76 px wide, rotated to travel angle, additive |
+| Player bullet 0 pulse | `lasers/laser_15` | 76 px wide, rotated |
 | Player bullet 1 spread pellet | `lasers/laser_10` | 30 px orb |
 | Player bullet 2 rear bolt | `lasers/laser_07` | 28 px orb |
 | Enemy bullet 0 laser (fighter, and boss 5-way) | `lasers/laser_14` | 74 px, rotated |
 | Enemy bullet 1 radial plasma (cruiser) | `lasers/laser_02` | 40 px orb |
-| Enemy bullet 2 missile | `missiles/missile_red_01..03` + `lasers/laser_37` trail | 34 px, 10 fps loop, drawn at `angle + π` (source nose points left) |
 | Enemy bullet 3 boss radial orb | `lasers/laser_03` | 58 px pulsing orb |
-| Player missile (kind 5) | `missiles/missile_green_01..03` + `laser_37` trail | 34 px, `angle + π` |
+| **Player missile** (kind 5) | body `lasers/laser_43` (50 px) + exhaust `lasers/laser_37` (62 px, α .55, flicker) + pulsing cyan-white warhead glow (r 8.5) | 4–7 % length pulse; no image files of its own |
+| **Enemy / boss missile** (kind 2 subtype 2) | body `lasers/laser_64` (56 px) + exhaust `lasers/laser_37` (72 px, α .85, flicker) + pulsing ember warhead glow (r 9.5) | reads heavier than the 74 px laser bolts |
 | XP orbs, stars, nebula, particles, shield bubble, rings, placeholder text | procedural | no assets |
 
-Deliberate omissions / substitutions:
-- **`assets/stars_bg.png` is not loaded.** The `Stars/` source is a sticker
-  sheet of cartoon star badges, not a sky (see `tools/ASSETS.md`). The starfield
-  is procedural: 150 far + 78 mid + 26 near stars, parallax tied to the camera,
-  a soft twinkle, an occasional shooting star, plus a baked teal nebula wash.
-- **Boss 5-way spread** bullets are `subtype 0` just like fighter bolts, so
-  they use `laser_14`; `laser_42` / `laser_41` stay unused.
-- `laser_42`, `laser_37` etc. are listed above where used; `misc/shootzy_*`
-  and `missile_yellow_*` are unused (placeholder grade / spare).
-- Ship-card art in `index.html` references `assets/ships/ship_small_body.png`,
-  `ship_gun_green.png`, `ship_medium_body.png`, `ship_big_gun_dual.png`,
-  `ship_small_b_body.png`, `ship_gun_gray.png` directly as `<img>`.
+`VoidLanceScene.SHIPS` exposes `{ playerLen: [60,66,57], wmax: 74, tierStep: 0.035,
+tierRanks: [2,5,9,13], enemies: [{len|max, label}…], attract: [{key,len,enemy,label}…],
+playerSprite(c,t), enemySprite(kind,sector), tierForState(state) }`.
 
-**Tints** are baked once per sprite at first use: player = mix 34 % toward cyan
-+ 10 % lift; enemy = mix 46 % toward ember; hit flash = flat white silhouette.
-Guns are drawn rotated 180° (source barrels point down, hulls point up).
+Deliberate omissions / substitutions:
+- **No `assets/missiles/`, `assets/misc/`, `assets/stars_bg.png`.** Those packs
+  had no verifiable licence (licence audit) and were removed from the kit; the
+  canvas never requests them. `Stars/StarsColored` was a sticker sheet of
+  cartoon star badges, not a sky — the starfield is procedural (150 far + 78
+  mid + 26 near stars, camera parallax, soft twinkle, occasional shooting star,
+  baked teal nebula wash).
+- **Boss 5-way spread** bullets are `subtype 0` like fighter bolts, so they use
+  `laser_14`; `laser_42` / `laser_41` stay unused.
+- Ship-card art in `index.html` loads `assets/ships/player_0_t1.png`,
+  `player_1_t1.png`, `player_2_t1.png` as a single `<img class="ship-sprite">`
+  per card (width 62 / 62 / 52 px in a 62 px art bay; locked cards are
+  desaturated + darkened, the selected card gets a cyan glow, hover scales 7 %).
+
+**Baked variants** (`variant(name, tint)` — one offscreen canvas per sprite and
+tint, created on first use): `flash` = flat white silhouette; `rim` = flat ember
+silhouette; `char` = scorched dark hull (luma × 0.34 + 10, slightly blue-grey).
+The raw sprite is always drawn untinted for the body.
 
 **Failures:** a sprite that fails to load logs one
 `[VoidLanceScene] asset missing: …` warning and falls back — ships draw as a
@@ -512,7 +564,7 @@ simulation state or DOM. Coordinates are world px.
 |---|---|---|
 | 0 | SHOT (a weapon, x/y muzzle) | cyan muzzle sparks (+smoke for `a=3`); also sets the player's facing to the muzzle direction for 420 ms |
 | 1 | HIT (a target kind, b dmg, x/y, c target subtype) | gold hit sparks; when `a !== 0` a small floating damage number (`b`). README.md says `a` is `3` (enemy) for HIT; `a === 0` (player) is treated as a light spark and left to PLAYER_HIT |
-| 2 | KILL (a enemy kind, b xp, x/y, c credit) | explosion scaled by kind (big + ring + smoke for boss), `+c` gold float, wreck sprite for cruiser/boss |
+| 2 | KILL (a enemy kind, b xp, x/y, c credit) | explosion scaled by kind (big + ring + smoke for boss), `+c` gold float, charred drifting hull of the killed ship for cruiser / boss (built from its own live sprite at that moment, so the wreck always matches the fleet / boss on screen) |
 | 3 | PLAYER_HIT (a 0 hull / 1 shield, b dmg, x/y) | shield: cyan ripple ring + bright bubble flash; hull: ember sparks + red screen-edge vignette + shake(6, 260 ms) |
 | 4 | DASH (x/y) | dash after-image ghosts for 165 ms + ring + sparks |
 | 5 | PICKUP (a 0 xp, b amount, x/y) | gold dot sparkle; `+b` float when `a !== 0` |
@@ -521,7 +573,7 @@ simulation state or DOM. Coordinates are world px.
 | 8 | BOSS_DOWN (a sector, x/y, c credit) | triple explosion, shockwave ring, `+c` float, ember flash, shake(14, 820 ms) |
 | 9 | SECTOR_CLEAR (a sector, x/y player, c bonus) | cyan ring at player, `+c` gold float, soft flash |
 | 10 | VICTORY | cyan-white screen flash |
-| 11 | DEATH (a sector, x/y, c banked) | big explosion + shockwave, ember flash, shake(12, 700 ms) |
+| 11 | DEATH (a sector, x/y, c banked) | big explosion + shockwave, charred hull of the player's current class/tier, ember flash, shake(12, 700 ms) |
 | 12 | UPGRADE (a id, b rank, x/y) | small cyan ring + sparks at player |
 | 13–15 | REROLL / BUY_META / SHIP_SELECT | no canvas effect |
 | 16 | RUN_START | clears particles/floats/rings/warnings, resets shake/flash, re-anchors the camera |

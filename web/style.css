@@ -532,7 +532,7 @@ p, h1, h2, dl, dd, dt { margin: 0; }
   display: grid;
   grid-template-columns: 466px 1fr;
   gap: 18px;
-  padding: 32px 40px 30px 40px;
+  padding: 32px 40px 46px 40px;
   background:
     linear-gradient(90deg,
       rgba(2, 7, 11, 0.72) 0%,
@@ -543,6 +543,27 @@ p, h1, h2, dl, dd, dt { margin: 0; }
 }
 
 .title-left { position: relative; display: flex; flex-direction: column; min-width: 0; }
+/* one-line attribution footer: sits under both columns, clear of the sound
+ * toggle (right: 168 px reserves its corner) */
+.title-colophon {
+  position: absolute;
+  left: 40px;
+  right: 168px;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  line-height: 1.2;
+  letter-spacing: 0.08em;
+  color: var(--ink-faint);
+  white-space: nowrap;
+  pointer-events: none;
+  animation: rise-in 520ms 520ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.title-colophon span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.colophon-mark { display: block; width: 5px; height: 5px; background: var(--cyan-lo); transform: rotate(45deg); flex: none; }
 .title-kicker {
   display: flex;
   align-items: center;
@@ -791,7 +812,7 @@ p, h1, h2, dl, dd, dt { margin: 0; }
 .ship-card {
   position: relative;
   display: grid;
-  grid-template-columns: 46px 1fr;
+  grid-template-columns: 62px 1fr;
   grid-template-rows: 1fr 28px;
   column-gap: 6px;
   height: 156px;
@@ -825,35 +846,38 @@ p, h1, h2, dl, dd, dt { margin: 0; }
   grid-row: 1;
   align-self: center;
   height: 92px;
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 .ship-art::before {
   content: '';
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 54px;
-  height: 54px;
+  width: 62px;
+  height: 62px;
   transform: translate(-50%, -50%);
   border-radius: 50%;
-  background: radial-gradient(circle, rgba(62, 240, 224, 0.30) 0%, rgba(62, 240, 224, 0.07) 52%, transparent 72%);
+  background: radial-gradient(circle, rgba(62, 240, 224, 0.30) 0%, rgba(62, 240, 224, 0.08) 52%, transparent 74%);
 }
-.ship-art img {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  filter: saturate(1.25) hue-rotate(118deg) brightness(1.05) drop-shadow(0 0 4px rgba(62, 240, 224, 0.55));
+/* one sprite per card (craftpix ship, nose up); sized by width so the wide
+ * tier-1 flyers and the tall Phantom sit in the same 62 px art bay */
+.ship-sprite {
+  position: relative;
+  display: block;
+  height: auto;
+  max-width: 100%;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55)) drop-shadow(0 0 6px rgba(62, 240, 224, 0.35));
+  transition: filter 140ms ease, transform 140ms ease;
 }
-.ship-card.is-locked .ship-art img { filter: saturate(0.5) hue-rotate(118deg) brightness(0.78); }
+#ship-0 .ship-sprite { width: 62px; }
+#ship-1 .ship-sprite { width: 62px; }
+#ship-2 .ship-sprite { width: 52px; }
+.ship-card.is-selected .ship-sprite { filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55)) drop-shadow(0 0 9px rgba(62, 240, 224, 0.6)); }
+.ship-card.is-locked .ship-sprite { filter: saturate(0.3) brightness(0.62) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.5)); }
 .ship-card.is-locked .ship-art::before { background: radial-gradient(circle, rgba(147, 182, 192, 0.2) 0%, transparent 70%); }
-.ship-hull { transform: translate(-50%, -50%); }
-.ship-gun { transform: translate(-50%, -50%) rotate(180deg); z-index: 1; }
-#ship-0 .ship-hull { width: 28px; }
-#ship-0 .ship-gun { width: 9px; top: 37%; }
-#ship-1 .ship-hull { width: 26px; }
-#ship-1 .ship-gun { width: 9px; top: 40%; }
-#ship-2 .ship-hull { width: 28px; }
-#ship-2 .ship-gun { width: 8px; top: 37%; }
+.ship-card:not(.is-selected):not(.is-locked):hover .ship-sprite { transform: scale(1.07); filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55)) drop-shadow(0 0 9px rgba(62, 240, 224, 0.6)); }
 
 .ship-body { grid-row: 1; grid-column: 2; min-width: 0; display: grid; align-content: center; gap: 1px; }
 .ship-head { display: grid; gap: 2px; }

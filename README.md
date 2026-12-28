@@ -51,19 +51,26 @@ They're driven through the real wasm by a scripted kiter bot, not fake snapshots
 ## Run it locally
 
 ```bash
-./play.sh          # http://127.0.0.1:8140/index.html
+python3 tools/prep_assets.py   # rebuilds web/assets/ (incl. the ships, which are gitignored)
+./play.sh                      # http://127.0.0.1:8140/index.html
 ```
+
+The CraftPix ship sprites are **not committed to this public repo** (their
+licence forbids redistributing the source files). `prep_assets.py` regenerates
+them from the local asset library; the Pages workflow pulls them from the
+private `MikeCase/voidlance-assets` repo at deploy time, as part of the game.
+Everything else in `web/assets/` (CC0 lasers, manifest) is public.
 
 ## Build and verify
 
 | What | Command |
 |---|---|
 | Build wasm → `web/voidlance.wasm` | `./build.sh` |
-| Sim tests (23: unit + bots) | `blood test` |
+| Sim tests (25: unit + bots) | `blood test` |
 | Bot battery printout | `blood test --show-output -k battery` |
 | Types / lints | `blood check` · `blood lint` |
-| wasm ABI checks (383) | `node tools/verify_wasm.mjs` |
-| Headless Chromium UI checks (195) | `cd web && node verify_ui.mjs` |
+| wasm ABI checks (413) | `node tools/verify_wasm.mjs` |
+| Headless Chromium UI checks (234) | `cd web && node verify_ui.mjs` |
 | Rebuild sprite kit + contact sheets | `python3 tools/prep_assets.py` |
 
 Needs Blood 0.0.23 (`~/.blood/bin`), Node 22+, Python 3 + Pillow for the asset
@@ -94,12 +101,20 @@ needs to answer.
 - **Small content pool.** 10 upgrades, 3 ships, 7 permanent upgrades, 4 enemy
   types, 3 bosses. That's the whole game right now.
 - **Desktop only in practice.** Portrait phones get a notice, not a layout.
-- **Art sources have no licence files.** The sprites come from packs already in
-  the local asset library (`shipz`, the Wenrexa laser pack, the Mega projectile
-  pack, `shootzy`) — see `tools/ASSETS.md` for exactly what came from where.
-  `Stars/StarsColored` turned out to be a sticker sheet rather than a starfield,
-  so the starfield is drawn procedurally in canvas and `stars_bg.png` is unused.
+- **Third-party art and fonts carry their own terms.** Ships come from the
+  paid CraftPix space shooter kit (use in games OK, source-file redistribution
+  not); lasers from Wenrexa (CC0); UI font Departure Mono (OFL 1.1); display
+  font Elv Pixels by ElvGames (credit required). Full details, credits and
+  exclusions in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md); what came
+  from where is in `tools/ASSETS.md`.
 
 ## Licence
 
-MIT — see `LICENSE`.
+MIT covers VoidLance's own source code and documentation — see `LICENSE`.
+Bundled third-party art, fonts and the Blood runtime keep their own terms: see
+[`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+
+Credit where it's due: ships from the CraftPix space shooter kit (courtesy
+credit — not required), laser sprites by Wenrexa (CC0 1.0), UI font Departure
+Mono by Helena Zhang (SIL OFL 1.1), display font Elv Pixels by ElvGames, and
+the wasm core built with Blood (MIT, © Anomaly).

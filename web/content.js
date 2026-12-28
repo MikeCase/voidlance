@@ -121,6 +121,8 @@
       kicker: 'TWIN-STICK SURVIVOR',
       alpha: 'ALPHA',
       alphaNote: 'EARLY ALPHA BUILD — EXPECT ROUGH EDGES',
+      // one-line attribution footer on the title screen (see THIRD-PARTY-NOTICES.md)
+      creditsLine: 'ART CRAFTPIX · LASERS WENREXA (CC0) · FONTS DEPARTURE MONO (OFL) / ELV PIXELS BY ELVGAMES',
       logoTop: 'VOID',
       logoBottom: 'LANCE',
       tagline: 'ONE SHIP. THREE SECTORS.\nNO BACKUP.',

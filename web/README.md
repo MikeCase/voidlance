@@ -431,12 +431,20 @@ contract's `State` shape (`CONTRACT.md` §4):
   `dom()`, `rects()`, `sceneInfo()`, `audioEvents()`, `audioState()`,
   `envelope()`, `persist()`, `paused()`, `setPaused(v)`, `clock()`, `packAim()`,
   `lastInput()`.
-- **`verify_ui.mjs`** (208 checks, headless Chromium via the cached Playwright
-  loader + `python3 -m http.server`): static assets, fresh boot, audio (18
-  hooks, throttle, mute, persistence), live play (start/HUD, aim-frame thrust
-  for WASD/arrows in both aim directions + i8 packing bytes + normalised
-  diagonal + dash along the thrust vector, mouse aim + kills/pause
-  freeze/abandon/retry/title), title shop (meta buy, ship
+- **`verify_ui.mjs`** (234 checks, headless Chromium via the cached Playwright
+  loader + `python3 -m http.server`): kit inventory derived from
+  `assets/manifest.json` + directory listings (exactly 21 craftpix ships +
+  66 lasers on disk; the 13 removed missile/misc/stars/old-`ship_*` paths 404;
+  every page request is tracked and any fetch of a removed asset fails
+  `checkClean`), fresh boot (scene loads exactly the 30 sprites — 21 ships +
+  `laser_02,03,07,10,14,15,37,43,64` — and the title requests no other asset),
+  reskin (ship-card `player_{0,1,2}_t1.png` art decoded, `#title-colophon`
+  text + placement, Departure Mono, `SHIPS.tierForState` / `playerSprite` /
+  `enemySprite` thresholds, hull tier on the dev seeds: t1 combat, t2 boss,
+  t4 victory), audio (18 hooks, throttle, mute, persistence), live play
+  (start/HUD, aim-frame thrust for WASD/arrows in both aim directions + i8
+  packing bytes + normalised diagonal + dash along the thrust vector, mouse
+  aim + kills/pause freeze/abandon/retry/title), title shop (meta buy, ship
   unlock/select, launch with selected ship, reload), `?dev=levelup` (click,
   keyboard, reroll key + button), `?dev=title|combat|boss|dead|victory`,
   autosave + mid-run reload + low-hull classes + bad envelopes, missing-wasm

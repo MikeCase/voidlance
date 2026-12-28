@@ -11,10 +11,11 @@
 // from `frame`; particles, ghosts, rings, floating numbers and screen shake are
 // page-local visual state fed by `events` (contract §3, types 0..18).
 //
-// Assets are loaded lazily from web/assets/ (Lane B kit). Missing or broken
-// images never throw: ships fall back to a labelled striped placeholder,
-// projectiles fall back to glowing dots. The starfield is procedural — the
-// Stars/ source pack is a sheet of cartoon star stickers, not a sky.
+// Assets are loaded lazily from web/assets/ (Lane B kit: craftpix ships + the
+// CC0 laser pack; missiles are composed from laser sprites, and the unlicensed
+// missile / misc / stars packs are not loaded). Missing or broken images never
+// throw: ships fall back to a labelled striped placeholder, projectiles fall
+// back to glowing dots. The starfield is procedural.
 'use strict'
 
 ;(function () {
@@ -42,33 +43,86 @@
     smoke: '60,74,84'
   }
 
-  // Tint recipes baked into offscreen canvases once per sprite.
-  //   player : mix 30 % toward cyan + a small lift (keeps hull shading, reads teal)
-  //   enemy  : mix 46 % toward ember (reads crimson-orange, keeps hull detail)
-  //   flash  : flat white silhouette (hit flash on hulls)
+  // Recipes baked into offscreen canvases once per ship sprite.
+  //   flash : flat white silhouette (hit flash, drawn over the hull)
+  //   rim   : flat ember silhouette (hostile outline drawn behind the hull)
+  //   char  : scorched dark hull (the brief wreck that drifts away from a kill)
   const TINT = {
-    player: { kind: 'mix', rgb: [62, 240, 224], a: 0.34, lift: 1.10 },
-    enemy: { kind: 'mix', rgb: [255, 86, 50], a: 0.46, lift: 1.03 },
-    flash: { kind: 'flash' }
+    flash: { kind: 'flat', rgb: [255, 255, 255] },
+    rim: { kind: 'flat', rgb: [255, 92, 54] },
+    char: { kind: 'char' }
   }
 
-  // ── ship compositions (Lane B picks; hulls bow-up, guns barrel-down → 180°) ─
-  //    fx/fy = gun centre as a fraction of hull width/height. `scale` multiplies
-  //    the native sprite pixels.
-  const SHIPS = {
-    player: [
-      { hull: 'ship_small_body', scale: 0.60, guns: [{ n: 'ship_gun_green', fx: 0.50, fy: 0.36 }], len: 63, bubble: 33 },
-      { hull: 'ship_medium_body', scale: 0.54, guns: [{ n: 'ship_gun_huge', fx: 0.50, fy: 0.30 }, { n: 'ship_gun_dual_gray', fx: 0.50, fy: 0.52 }], len: 97, bubble: 45 },
-      { hull: 'ship_small_b_body', scale: 0.60, guns: [{ n: 'ship_gun_gray', fx: 0.50, fy: 0.35 }], len: 63, bubble: 31 }
-    ],
-    enemy: [
-      { hull: 'ship_small_body', scale: 0.41, guns: [], label: 'SCOUT' },
-      { hull: 'ship_medium_body_b', scale: 0.42, guns: [{ n: 'ship_gun_red', fx: 0.50, fy: 0.34 }], label: 'FIGHTER' },
-      { hull: 'ship_medium_body', scale: 0.68, guns: [{ n: 'ship_gun_dual_green', fx: 0.50, fy: 0.32 }, { n: 'ship_gun_red', fx: 0.50, fy: 0.56 }], label: 'CRUISER' },
-      { hull: 'ship_large_body', scale: 0.62, guns: [{ n: 'ship_gun_huge', fx: 0.50, fy: 0.28 }, { n: 'ship_big_gun_dual', fx: 0.50, fy: 0.50 }, { n: 'ship_gun_dual_gray', fx: 0.50, fy: 0.76 }], label: 'BOSS' }
-    ]
+  // ── ships (craftpix space kit, Lane B v2) ─────────────────────────────────
+  // One sprite per ship, drawn **nose up**, centred on the sim position and
+  // rotated to the heading (rotation 0 = facing up, same convention as before).
+  //   players : player_{0 Interceptor | 1 Juggernaut | 2 Phantom}_t1..t5, tier
+  //             picked from the total in-run upgrade ranks (TIER_RANKS).
+  //   enemies : enemy_0 scout, enemy_1 fighter, enemy_2 cruiser.
+  //   bosses  : boss_{state.sector} — boss_1 pirate mech (sector 1),
+  //             boss_2 crystal formation (sector 2), boss_3 organic UFO (3).
+  // Draw sizes: `len` = on-screen length along the facing axis (height),
+  // `max` = long-axis length for the wide boss hulls, `wmax` = width cap so a
+  // wide flyer tier does not spill across the lane.
+  const PLAYER_LEN = [60, 66, 57]       // Interceptor / Juggernaut / Phantom at t1
+  const PLAYER_WMAX = 74
+  const TIER_STEP = 0.035               // +3.5 % length per tier (about +14 % at t5)
+  const TIER_RANKS = [2, 5, 9, 13]      // upgrade-rank sums where t2 / t3 / t4 / t5 begin
+  const ENEMY_SPECS = [
+    { len: 44, label: 'SCOUT' },
+    { len: 58, label: 'FIGHTER' },
+    { len: 86, label: 'CRUISER' },
+    { max: 148, label: 'BOSS' }
+  ]
+  // Attract cast on the title screen: sprite, drawn length, hostile?
+  const ATTRACT = [
+    { key: 'player_0_t2', len: 64, enemy: false, label: 'SHIP' },
+    { key: 'player_2_t1', len: 58, enemy: false, label: 'SHIP' },
+    { key: 'enemy_1', len: 56, enemy: true, label: 'FIGHTER' }
+  ]
+
+  function playerSprite(cls, tier) { return 'player_' + clamp(cls | 0, 0, 2) + '_t' + clamp(tier | 0, 1, 5) }
+  function enemySprite(kind, sector) {
+    return kind === 3 ? 'boss_' + clamp(sector | 0, 1, 3) : 'enemy_' + clamp(kind | 0, 0, 2)
   }
-  const WRECKS = { 2: { name: 'ship_medium_body_destroyed', scale: 0.68 }, 3: { name: 'ship_large_body_destroyed', scale: 0.62 } }
+  // Total in-run upgrade ranks → hull tier 1..5.
+  function tierForState(state) {
+    const u = state && state.upgrades ? state.upgrades : null
+    if (!u) return 1
+    let sum = 0
+    for (let i = 0; i < u.length; i++) sum += u[i] | 0
+    let tier = 1
+    for (let k = 0; k < TIER_RANKS.length; k++) if (sum >= TIER_RANKS[k]) tier = k + 2
+    return tier
+  }
+  // Drawn size of a sprite from its natural aspect. Falls back to a plain box
+  // while the image is still loading or if it failed.
+  function shipBox(key, spec) {
+    const rec = IMG[key]
+    const ok = !!(rec && rec.ok)
+    if (!ok) {
+      if (spec.max) return { w: spec.max, h: spec.max * 0.62 }
+      const len = spec.len || 48
+      return { w: Math.min(len * 0.9, spec.wmax || 999), h: len }
+    }
+    const w0 = rec.img.naturalWidth, h0 = rec.img.naturalHeight
+    let sc
+    if (spec.max) sc = spec.max / Math.max(w0, h0)
+    else {
+      sc = spec.len / h0
+      if (spec.wmax && w0 * sc > spec.wmax) sc = spec.wmax / w0
+    }
+    return { w: w0 * sc, h: h0 * sc }
+  }
+  // Sprite + drawn box for the player's current ship class and upgrade tier.
+  function playerLook(cls, state) {
+    const c = clamp(cls | 0, 0, 2)
+    const tier = tierForState(state)
+    const key = playerSprite(c, tier)
+    const len = PLAYER_LEN[c] * (1 + TIER_STEP * (tier - 1))
+    const box = shipBox(key, { len: len, wmax: PLAYER_WMAX })
+    return { key: key, tier: tier, w: box.w, h: box.h }
+  }
 
   // ── projectile sprites: target width in world px + rotation rule ───────────
   const BOLTS = {
@@ -78,22 +132,17 @@
     e0: { key: 'laser_14', w: 74, rot: true },       // enemy laser (red comet)
     e1: { key: 'laser_02', w: 40, rot: false },      // enemy radial plasma (red orb)
     e3: { key: 'laser_03', w: 58, rot: false },      // boss radial orb (magenta orb)
-    trail: { key: 'laser_37', w: 34, rot: true }     // enemy missile trail (orange wisp)
+    // Missiles are built from the CC0 laser pack too (no missile art files):
+    // a body comet + an exhaust streak + a pulsing glow head, see drawMissile.
+    pm: { body: 'laser_43', bw: 50, trail: 'laser_37', tw: 62, trailA: 0.55, head: 'player', headR: 8.5 },  // player homing missile
+    em: { body: 'laser_64', bw: 56, trail: 'laser_37', tw: 72, trailA: 0.85, head: 'ember', headR: 9.5 }    // enemy / boss missile
   }
 
   // ── assets ────────────────────────────────────────────────────────────────
-  const SHIP_FILES = [
-    'ship_small_body', 'ship_small_b_body', 'ship_medium_body', 'ship_medium_body_b', 'ship_large_body',
-    'ship_gun_green', 'ship_gun_gray', 'ship_gun_huge', 'ship_gun_dual_gray', 'ship_gun_dual_green',
-    'ship_gun_red', 'ship_big_gun_dual', 'ship_gun_base_dark',
-    'ship_gun_green_hit', 'ship_gun_gray_hit', 'ship_gun_huge_hit', 'ship_gun_dual_gray_hit',
-    'ship_gun_dual_green_hit', 'ship_gun_red_hit', 'ship_big_gun_dual_hit',
-    'ship_gun_huge_destroyed', 'ship_big_gun_dual_destroyed',
-    'ship_small_body_destroyed', 'ship_small_body_b_destroyed', 'ship_medium_body_destroyed',
-    'ship_medium_body_b_destroyed', 'ship_large_body_destroyed'
-  ]
-  const LASER_FILES = ['laser_02', 'laser_03', 'laser_07', 'laser_10', 'laser_14', 'laser_15', 'laser_37']
-  const MISSILE_FILES = ['missile_green_01', 'missile_green_02', 'missile_green_03', 'missile_red_01', 'missile_red_02', 'missile_red_03']
+  const SHIP_FILES = []
+  for (let c = 0; c < 3; c++) for (let t = 1; t <= 5; t++) SHIP_FILES.push(playerSprite(c, t))
+  SHIP_FILES.push('enemy_0', 'enemy_1', 'enemy_2', 'boss_1', 'boss_2', 'boss_3')
+  const LASER_FILES = ['laser_02', 'laser_03', 'laser_07', 'laser_10', 'laser_14', 'laser_15', 'laser_37', 'laser_43', 'laser_64']
 
   const IMG = {}              // name -> { img, ok, failed, variants:{} }
   let assetsRequested = false
@@ -115,7 +164,6 @@
     assetsRequested = true
     for (const n of SHIP_FILES) requestImage(n, 'assets/ships/' + n + '.png')
     for (const n of LASER_FILES) requestImage(n, 'assets/lasers/' + n + '.png')
-    for (const n of MISSILE_FILES) requestImage(n, 'assets/missiles/' + n + '.png')
   }
 
   // Tinted / silhouetted copy of a loaded sprite, cached per variant.
@@ -131,31 +179,22 @@
       c.width = img.naturalWidth; c.height = img.naturalHeight
       const g = c.getContext('2d')
       const t = TINT[tint]
-      if (t.kind === 'flash') {
+      if (t.kind === 'flat') {
         g.drawImage(img, 0, 0)
         g.globalCompositeOperation = 'source-in'
-        g.fillStyle = '#ffffff'
+        g.fillStyle = 'rgb(' + t.rgb.join(',') + ')'
         g.fillRect(0, 0, c.width, c.height)
       } else {
+        // char: scorched, desaturated, dark hull
         g.drawImage(img, 0, 0)
         const id = g.getImageData(0, 0, c.width, c.height)
         const d = id.data
-        if (t.kind === 'mix') {
-          const k = 1 - t.a, L = t.lift || 1
-          for (let i = 0; i < d.length; i += 4) {
-            if (!d[i + 3]) continue
-            d[i] = clamp((d[i] * k + t.rgb[0] * t.a) * L, 0, 255)
-            d[i + 1] = clamp((d[i + 1] * k + t.rgb[1] * t.a) * L, 0, 255)
-            d[i + 2] = clamp((d[i + 2] * k + t.rgb[2] * t.a) * L, 0, 255)
-          }
-        } else {
-          const m = t.rgb
-          for (let i = 0; i < d.length; i += 4) {
-            if (!d[i + 3]) continue
-            d[i] = clamp(d[i] * m[0], 0, 255)
-            d[i + 1] = clamp(d[i + 1] * m[1], 0, 255)
-            d[i + 2] = clamp(d[i + 2] * m[2], 0, 255)
-          }
+        for (let i = 0; i < d.length; i += 4) {
+          if (!d[i + 3]) continue
+          const v = (d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11) * 0.34 + 10
+          d[i] = clamp(v * 0.80, 0, 255)
+          d[i + 1] = clamp(v * 0.94, 0, 255)
+          d[i + 2] = clamp(v * 1.06, 0, 255)
         }
         g.putImageData(id, 0, 0)
       }
@@ -421,11 +460,12 @@
     }
   }
 
-  function addWreck(name, scale, tint, x, y, dur) {
+  // A brief charred hull that drifts and fades after a kill (no destroyed sprites).
+  function addWreck(key, w, h, x, y, dur) {
     spawnPart({
-      shape: 'wreck', x: x, y: y, vx: (Math.random() - 0.5) * 26, vy: (Math.random() - 0.5) * 26,
-      age: 0, dur: dur || 950, size: 0, name: name, scale: scale, tint: tint,
-      rot: Math.random() * TAU, vr: (Math.random() - 0.5) * 0.7, rgb: RGB.ember, drag: 0.004
+      shape: 'wreck', x: x, y: y, vx: (Math.random() - 0.5) * 22, vy: (Math.random() - 0.5) * 22,
+      age: 0, dur: dur || 950, key: key, w: w, h: h,
+      rot: Math.random() * TAU, vr: (Math.random() - 0.5) * 0.5, drag: 0.004
     })
   }
 
@@ -468,16 +508,15 @@
           }
           break
         }
-        case 2: { // KILL — explosion sized by enemy kind, credit float, optional wreck
-          explode(x, y, clamp(a, 0, 3))
+        case 2: { // KILL — explosion sized by enemy kind, credit float, charred hull
+          const kind = clamp(a, 0, 3)
+          explode(x, y, kind)
           if (c > 0) addFloat('+' + c, x, y - 22, RGB.gold, 20, 820)
-          if (WRECKS[a]) {
-            const w = WRECKS[a]
-            addWreck(w.name, w.scale, 'enemy', x, y, a === 3 ? 1300 : 900)
-          }
-          if (a === 3) {
-            addWreck('ship_gun_huge_destroyed', 0.62, 'enemy', x - 12, y + 8, 1400)
-            addWreck('ship_big_gun_dual_destroyed', 0.62, 'enemy', x + 14, y - 10, 1400)
+          if (kind >= 2) {
+            const key = enemySprite(kind, state ? state.sector : 1)
+            const spec = ENEMY_SPECS[kind]
+            const box = shipBox(key, { len: spec.len || 0, max: spec.max || 0 })
+            addWreck(key, box.w, box.h, x, y, kind === 3 ? 1500 : 950)
           }
           break
         }
@@ -554,6 +593,10 @@
             explode(x, y, 3)
             explode(x, y, 2)
             addRing(x, y, 20, 220, RGB.emberHi, 700, 3)
+            if (player) {
+              const look = playerLook(clamp(player.subtype | 0, 0, 2), state)
+              addWreck(look.key, look.w, look.h, x, y, 1200)
+            }
           }
           flash('255,96,56', 0.22, 700)
           shake(12, 700)
@@ -622,13 +665,13 @@
     // ambient emitters (player thrust, dash ghosts, boss thruster) — need dt > 0
     if (dt > 0 && player && mode === 1) {
       const sp = Math.hypot(player.vx || 0, player.vy || 0)
+      const look = playerLook(clamp(player.subtype | 0, 0, 2), state)
       V.thrAcc += dt
       if (V.thrAcc >= 42) {
         V.thrAcc = 0
         const ang = playerAngle(player, now, state)
         const fx = Math.sin(ang), fy = -Math.cos(ang)
-        const spec = SHIPS.player[clamp(player.subtype | 0, 0, 2)]
-        const back = spec.len * 0.46
+        const back = look.h * 0.46
         const tx = player.x - fx * back, ty = player.y - fy * back
         const j = 0.22
         spawnPart({
@@ -644,8 +687,7 @@
           V.ghostAcc = 0
           spawnPart({
             shape: 'ghost', x: player.x, y: player.y, vx: 0, vy: 0,
-            age: 0, dur: 210, size: 0, cls: clamp(player.subtype | 0, 0, 2), ang: playerAngle(player, now, state),
-            rgb: RGB.player, scale: SHIPS.player[clamp(player.subtype | 0, 0, 2)].scale
+            age: 0, dur: 210, size: 0, key: look.key, w: look.w, h: look.h, ang: playerAngle(player, now, state)
           })
         }
       }
@@ -785,25 +827,26 @@
     // left of the title overlay. The title camera sits at ~(160, 90) in world
     // space, so every coordinate below is that screen band + (160, 90).
     const t = now / 1000
-    if (which === 0) { // Interceptor
+    const cast = ATTRACT[which]
+    if (which === 0) { // Interceptor t2
       const x = 452 + 152 * Math.sin(t * 0.24 + 0.4)
       const y = 536 + 62 * Math.sin(t * 0.37 + 1.3)
       const vx = 152 * 0.24 * Math.cos(t * 0.24 + 0.4)
       const vy = 62 * 0.37 * Math.cos(t * 0.37 + 1.3)
-      return { x: x, y: y, ang: Math.atan2(vy, vx) + PI / 2, cls: 0, enemy: false, k: 0.64, back: 28 }
+      return { x: x, y: y, ang: Math.atan2(vy, vx) + PI / 2, key: cast.key, len: cast.len, enemy: cast.enemy, label: cast.label }
     }
-    if (which === 1) { // Phantom
+    if (which === 1) { // Phantom t1
       const x = 374 + 104 * Math.cos(t * 0.31 + 1.9)
       const y = 568 + 44 * Math.sin(t * 0.46 + 0.4)
       const vx = -104 * 0.31 * Math.sin(t * 0.31 + 1.9)
       const vy = 44 * 0.46 * Math.cos(t * 0.46 + 0.4)
-      return { x: x, y: y, ang: Math.atan2(vy, vx) + PI / 2, cls: 2, enemy: false, k: 0.62, back: 28 }
+      return { x: x, y: y, ang: Math.atan2(vy, vx) + PI / 2, key: cast.key, len: cast.len, enemy: cast.enemy, label: cast.label }
     }
     const x = 478 + 148 * Math.sin(t * 0.19 + 3.6)
     const y = 576 + 56 * Math.cos(t * 0.27 + 0.2)
     const vx = 148 * 0.19 * Math.cos(t * 0.19 + 3.6)
     const vy = -56 * 0.27 * Math.sin(t * 0.27 + 0.2)
-    return { x: x, y: y, ang: Math.atan2(vy, vx) + PI / 2, cls: 1, enemy: true, k: 0.5, back: 21 }
+    return { x: x, y: y, ang: Math.atan2(vy, vx) + PI / 2, key: cast.key, len: cast.len, enemy: cast.enemy, label: cast.label }
   }
 
   function attractBolt(actor, hostile) {
@@ -818,12 +861,17 @@
 
   function drawAttract(g, now) {
     // keep actors drawn in front of the background but behind particles
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < ATTRACT.length; i++) {
       const a = attractActor(now, i)
-      const spec = a.enemy ? SHIPS.enemy[a.cls] : SHIPS.player[a.cls]
-      const tint = a.enemy ? 'enemy' : 'player'
-      drawEngineGlow(g, a.x, a.y, a.ang, a.back, a.enemy ? 0.26 : 0.32, a.enemy ? 0.4 : 0.62, a.enemy, now)
-      drawShipComposite(g, spec, tint, a.x, a.y, a.ang, a.k, false, {})
+      const box = shipBox(a.key, { len: a.len, wmax: 78 })
+      g.save()
+      g.globalCompositeOperation = 'lighter'
+      const gr = a.enemy ? Math.max(box.w, box.h) * 0.95 : 40 + box.h * 0.25
+      g.globalAlpha = a.enemy ? 0.14 : 0.17
+      g.drawImage(V.glow[a.enemy ? 'ember' : 'player'], a.x - gr, a.y - gr, gr * 2, gr * 2)
+      g.restore()
+      drawEngineGlow(g, a.x, a.y, a.ang, box.h * 0.44, a.enemy ? 0.28 : 0.34, a.enemy ? 0.42 : 0.62, a.enemy, now)
+      drawShip(g, a.key, a.x, a.y, a.ang, box.w, box.h, { enemy: a.enemy, rim: a.enemy ? 0.42 : 0, label: a.label })
     }
   }
 
@@ -873,61 +921,42 @@
     g.restore()
   }
 
-  function playerGuns(spec, cls, upg) {
-    const guns = spec.guns.slice()
-    const twin = upg && upg[0] ? upg[0] | 0 : 0
-    const rear = upg && upg[5] ? upg[5] | 0 : 0
-    if (twin >= 1) guns.push({ n: 'ship_gun_green', fx: cls === 1 ? 0.30 : 0.24, fy: cls === 1 ? 0.44 : 0.44, back: false })
-    if (twin >= 3) guns.push({ n: 'ship_gun_green', fx: cls === 1 ? 0.70 : 0.76, fy: cls === 1 ? 0.44 : 0.44, back: false })
-    if (rear >= 1) {
-      if (rear >= 2) {
-        guns.push({ n: 'ship_gun_gray', fx: 0.30, fy: 0.74, back: true })
-        guns.push({ n: 'ship_gun_gray', fx: 0.70, fy: 0.74, back: true })
-      } else {
-        guns.push({ n: 'ship_gun_gray', fx: 0.50, fy: 0.76, back: true })
-      }
-    }
-    return guns
-  }
-
-  function drawShipComposite(g, spec, tint, x, y, ang, scale, flash, opts) {
+  // Draw one ship sprite centred at (x, y), rotated by `ang` (0 = nose up).
+  // opts: { enemy, label, alpha, flash, rim }
+  //   rim   = 0..1 ember silhouette behind the hull (hostile outline)
+  //   flash = hit flash: white silhouette composited over the hull
+  function drawShip(g, key, x, y, ang, w, h, opts) {
     const o = opts || {}
-    const variantName = tint || 'player'
-    const hull = variant(spec.hull, variantName)
-    const hullState = hull ? 'ok' : assetState(spec.hull)
-    const W0 = hull ? hull.width : 54, H0 = hull ? hull.height : 105
-    const hw = W0 * scale, hh = H0 * scale
+    const img = variant(key, null)
+    const color = o.enemy ? COL.ember : COL.player
     const alpha = o.alpha != null ? o.alpha : 1
-    if (!hull) {
-      if (hullState === 'failed') placeholder(g, x, y, Math.max(22, hw), Math.max(34, hh), spec.label || 'SHIP', tint === 'enemy' ? COL.ember : COL.player, ang, alpha)
-      else pendingMark(g, x, y, 10, tint === 'enemy' ? COL.ember : COL.player, alpha)
+    if (!img) {
+      if (assetState(key) === 'failed') placeholder(g, x, y, Math.max(22, w), Math.max(26, h), o.label || 'SHIP', color, ang, alpha)
+      else pendingMark(g, x, y, 10, color, alpha)
       return
     }
     g.save()
     g.translate(x, y)
     g.rotate(ang)
     g.globalAlpha *= alpha
-    g.drawImage(hull, -hw / 2, -hh / 2, hw, hh)
-    if (flash) {
-      const fl = variant(spec.hull, 'flash')
-      if (fl) {
-        g.globalAlpha *= 0.88
-        g.drawImage(fl, -hw / 2, -hh / 2, hw, hh)
+    if (o.rim) {
+      const rim = variant(key, 'rim')
+      if (rim) {
+        g.save()
+        g.globalCompositeOperation = 'lighter'
+        g.globalAlpha *= o.rim
+        const k = 1.075
+        g.drawImage(rim, -w * k / 2, -h * k / 2, w * k, h * k)
+        g.restore()
       }
     }
-    const guns = o.guns || spec.guns
-    for (let i = 0; i < guns.length; i++) {
-      const gun = guns[i]
-      const gname = flash ? gun.n + '_hit' : gun.n
-      let gi = variant(gname, flash ? null : variantName)
-      if (!gi && flash) gi = variant(gun.n, variantName)
-      if (!gi) continue
-      const gw = gi.width * scale, gh = gi.height * scale
-      g.save()
-      g.translate((gun.fx - 0.5) * hw, (gun.fy - 0.5) * hh)
-      if (!gun.back) g.rotate(PI)
-      g.drawImage(gi, -gw / 2, -gh / 2, gw, gh)
-      g.restore()
+    g.drawImage(img, -w / 2, -h / 2, w, h)
+    if (o.flash) {
+      const fl = variant(key, 'flash')
+      if (fl) {
+        g.globalAlpha *= 0.8
+        g.drawImage(fl, -w / 2, -h / 2, w, h)
+      }
     }
     g.restore()
   }
@@ -970,24 +999,27 @@
     g.restore()
   }
 
-  function drawEnemy(g, e, now) {
+  function drawEnemy(g, e, now, state) {
     const kind = clamp(e.subtype | 0, 0, 3)
-    const spec = SHIPS.enemy[kind]
+    const spec = ENEMY_SPECS[kind]
     const flags = e.flags | 0
     const flash = (flags & 1) !== 0
     const elite = (flags & 2) !== 0
     const phase2 = (flags & 4) !== 0
-    const sc = spec.scale * (elite ? 1.12 : 1)
     const ang = enemyAngle(e, 0)
     e._pa = ang
     const x = +e.x || 0, y = +e.y || 0
+    const key = enemySprite(kind, state ? state.sector : 1)
+    const box = shipBox(key, kind === 3
+      ? { max: spec.max * (elite ? 1.08 : 1) }
+      : { len: spec.len * (elite ? 1.12 : 1) })
 
     // hostile ground glow
     g.save()
     g.globalCompositeOperation = 'lighter'
     const pulse = V.reduced ? 0 : 0.5 + 0.5 * Math.sin(now * 0.004 + x * 0.01)
-    const gr = kind === 3 ? 120 : kind === 2 ? 62 : kind === 1 ? 40 : 30
-    g.globalAlpha = (kind === 3 ? 0.22 : 0.12) + (phase2 ? 0.08 * pulse : 0)
+    const gr = Math.max(34, Math.max(box.w, box.h) * 0.95)
+    g.globalAlpha = (kind === 3 ? 0.24 : 0.14) + (phase2 ? 0.08 * pulse : 0)
     g.drawImage(V.glow.ember, x - gr, y - gr, gr * 2, gr * 2)
     g.restore()
 
@@ -998,14 +1030,15 @@
       g.rotate(V.reduced ? 0 : now * 0.0006)
       g.strokeStyle = 'rgba(255,190,110,0.75)'
       g.lineWidth = 1.6
+      const rr = Math.max(box.w, box.h) * 0.62 + 4
       for (let k = 0; k < 4; k++) {
-        g.beginPath(); g.arc(0, 0, (kind === 2 ? 34 : 22), k * PI / 2 + 0.2, k * PI / 2 + 0.95); g.stroke()
+        g.beginPath(); g.arc(0, 0, rr, k * PI / 2 + 0.2, k * PI / 2 + 0.95); g.stroke()
       }
       g.restore()
     }
     if (kind === 3) {
-      // boss: rotating targeting brackets
-      const rr = 96 + (phase2 ? 6 * pulse : 0)
+      // boss: rotating targeting brackets around the hull
+      const rr = Math.max(box.w, box.h) * 0.5 + 34 + (phase2 ? 6 * pulse : 0)
       g.save()
       g.translate(x, y)
       g.rotate(V.reduced ? 0 : now * 0.0005)
@@ -1018,16 +1051,15 @@
       g.restore()
     }
 
-    drawEngineGlow(g, x, y, ang, kind === 3 ? 56 : kind === 2 ? 29 : 14, kind === 3 ? 0.5 : 0.3, kind === 3 ? 0.3 : 0.24, true, now)
+    drawEngineGlow(g, x, y, ang, box.h * 0.42, kind === 3 ? 0.52 : kind === 2 ? 0.34 : 0.27, kind === 3 ? 0.32 : 0.24, true, now)
 
-    // elite / boss-phase: strong white hot edge when flashing handled by `flash`
-    drawShipComposite(g, spec, 'enemy', x, y, ang, sc, flash, { enemy: true })
+    // ember rim keeps every fleet (even the blue crystal scout) reading hostile
+    drawShip(g, key, x, y, ang, box.w, box.h, { enemy: true, flash: flash, rim: kind === 3 ? 0.5 : 0.4, label: spec.label })
   }
 
   function drawPlayer(g, p, now, state) {
     const cls = clamp(p.subtype | 0, 0, 2)
-    const spec = SHIPS.player[cls]
-    const upg = state && state.upgrades ? state.upgrades : null
+    const look = playerLook(cls, state)
     const ang = playerAngle(p, now, state)
     const x = +p.x || 0, y = +p.y || 0
     const invuln = state && state.player ? +state.player.invulnMs || 0 : 0
@@ -1038,18 +1070,18 @@
 
     g.save()
     g.globalCompositeOperation = 'lighter'
-    const gr = cls === 1 ? 62 : 50
+    const gr = 40 + look.h * 0.25
     g.globalAlpha = 0.20
     g.drawImage(V.glow.player, x - gr, y - gr, gr * 2, gr * 2)
     g.restore()
 
-    drawEngineGlow(g, x, y, ang, spec.len * 0.42, cls === 1 ? 0.32 : 0.26, dashing ? 0.75 : 0.5, false, now)
+    drawEngineGlow(g, x, y, ang, look.h * 0.44, cls === 1 ? 0.34 : 0.28, dashing ? 0.8 : 0.55, false, now)
 
-    drawShipComposite(g, spec, 'player', x, y, ang, spec.scale, false, { alpha: alpha, guns: playerGuns(spec, cls, upg) })
+    drawShip(g, look.key, x, y, ang, look.w, look.h, { alpha: alpha, label: 'SHIP' })
 
     // shield bubble: only while the shield holds (i-frames use the blink above)
     const shield = state && state.player ? +state.player.shield || 0 : 0
-    if (shield > 0) drawShieldBubble(g, x, y, spec.bubble + (cls === 1 ? 4 : 0), now, state)
+    if (shield > 0) drawShieldBubble(g, x, y, Math.max(32, look.h * 0.5 + 5), now, state)
   }
 
   // ── projectiles ───────────────────────────────────────────────────────────
@@ -1086,26 +1118,39 @@
     g.restore()
   }
 
-  function drawMissile(g, frames, x, y, ang, wpx, now, alpha, rgb) {
-    const rec = IMG[frames + '_0' + (Math.floor(now / 100) % 3 + 1)]
-    const rot = ang + PI // source nose points left (-X)
-    if (rec && rec.ok) {
-      const img = rec.img
-      const s = wpx / img.width
-      const w = img.width * s, h = img.height * s
-      g.save()
-      g.globalAlpha *= alpha == null ? 1 : alpha
-      g.translate(x, y)
-      g.rotate(rot)
-      g.drawImage(img, -w / 2, -h / 2, w, h)
-      g.restore()
-      return
-    }
+  // Missile from laser sprites: exhaust streak pushed back behind the body, a
+  // heavy body comet, and a pulsing warhead glow at the nose. Streak sprites
+  // point right (head at +X), so everything rotates by the travel angle.
+  function drawMissile(g, spec, x, y, ang, now) {
+    const pulse = V.reduced ? 1 : 0.93 + 0.07 * Math.sin(now * 0.022 + x * 0.05 + y * 0.03)
+    const flick = V.reduced ? 0.8 : 0.72 + 0.28 * Math.sin(now * 0.045 + x * 0.11)
+    const fx = Math.cos(ang), fy = Math.sin(ang)
     g.save()
     g.globalCompositeOperation = 'lighter'
-    g.globalAlpha *= alpha == null ? 1 : alpha
-    const r = wpx * 0.8
-    g.drawImage(V.glow[rgb || 'ember'], x - r, y - r, r * 2, r * 2)
+    const trec = IMG[spec.trail]
+    if (trec && trec.ok) {
+      const tw = spec.tw, th = tw * trec.img.height / trec.img.width
+      g.save()
+      g.globalAlpha *= spec.trailA * flick
+      g.translate(x - fx * tw * 0.2, y - fy * tw * 0.2)
+      g.rotate(ang)
+      g.drawImage(trec.img, -tw / 2, -th / 2, tw, th)
+      g.restore()
+    }
+    const brec = IMG[spec.body]
+    const bw = spec.bw * pulse
+    if (brec && brec.ok) {
+      const bh = bw * brec.img.height / brec.img.width
+      g.save()
+      g.translate(x, y)
+      g.rotate(ang)
+      g.drawImage(brec.img, -bw / 2, -bh / 2, bw, bh)
+      g.restore()
+    }
+    // pulsing warhead glow at the nose
+    const hr = spec.headR * (1 + (pulse - 1) * 1.6)
+    g.globalAlpha *= 0.9
+    g.drawImage(V.glow[spec.head], x + fx * spec.bw * 0.22 - hr, y + fy * spec.bw * 0.22 - hr, hr * 2, hr * 2)
     g.restore()
   }
 
@@ -1154,22 +1199,7 @@
       if (!m) continue
       const x = +m.x || 0, y = +m.y || 0
       const ang = travelAngle(+m.vx || 0, +m.vy || 0, V.playerAngle - PI / 2)
-      // exhaust trail behind the missile
-      const fx = Math.cos(ang), fy = Math.sin(ang)
-      const tr = 0.55 + (V.reduced ? 0 : 0.2 * Math.sin(now * 0.04 + x))
-      const tkey = BOLTS.trail.key
-      const trec = IMG[tkey]
-      if (trec && trec.ok) {
-        const tw = 26, th = tw * trec.img.height / trec.img.width
-        g.save()
-        g.globalCompositeOperation = 'lighter'
-        g.globalAlpha = tr
-        g.translate(x - fx * 15, y - fy * 15)
-        g.rotate(ang)
-        g.drawImage(trec.img, -tw / 2, -th / 2, tw, th)
-        g.restore()
-      }
-      drawMissile(g, 'missile_green', x, y, ang, 34, now, 1, 'player')
+      drawMissile(g, BOLTS.pm, x, y, ang, now)
     }
     // enemy bullets (kind 2)
     const eb = buckets[2]
@@ -1182,19 +1212,7 @@
       if (sub === 1) {
         drawBoltSprite(g, BOLTS.e1.key, x, y, BOLTS.e1.w, 0, 1, 'ember', 10)
       } else if (sub === 2) {
-        const fx = Math.cos(ang), fy = Math.sin(ang)
-        const trec = IMG[BOLTS.trail.key]
-        if (trec && trec.ok) {
-          const tw = 34, th = tw * trec.img.height / trec.img.width
-          g.save()
-          g.globalCompositeOperation = 'lighter'
-          g.globalAlpha = 0.55 + (V.reduced ? 0 : 0.2 * Math.sin(now * 0.04 + x))
-          g.translate(x - fx * 15, y - fy * 15)
-          g.rotate(ang)
-          g.drawImage(trec.img, -tw / 2, -th / 2, tw, th)
-          g.restore()
-        }
-        drawMissile(g, 'missile_red', x, y, ang, 34, now, 1, 'ember')
+        drawMissile(g, BOLTS.em, x, y, ang, now)
       } else if (sub === 3) {
         // boss orb: pulsing core + magenta orb sprite
         const pr = V.reduced ? 0.85 : 0.8 + 0.2 * Math.sin(now * 0.012 + x * 0.03 + y * 0.02)
@@ -1271,25 +1289,26 @@
         g.fillRect(-p.size / 2, -p.size / 4, p.size, p.size / 2)
         g.restore()
       } else if (p.shape === 'ghost') {
-        // hull ghost drawn source-over so it reads as a cyan after-image
-        const hull = variant(SHIPS.player[p.cls].hull, 'player')
-        if (hull) {
-          const hw = hull.width * p.scale, hh = hull.height * p.scale
+        // dash after-image: the hull itself, added on top as a cyan-white flash
+        const img = variant(p.key, null)
+        if (img) {
           g.save()
           g.globalCompositeOperation = 'lighter'
-          g.globalAlpha = fade * 0.5
+          g.globalAlpha = fade * 0.4
           g.translate(p.x, p.y); g.rotate(p.ang)
-          g.drawImage(hull, -hw / 2, -hh / 2, hw, hh)
+          g.drawImage(img, -p.w / 2, -p.h / 2, p.w, p.h)
           g.restore()
         }
       } else if (p.shape === 'wreck') {
-        const img = variant(p.name, p.tint)
+        // charred hull drifting away from a kill (no destroyed-ship sprites)
+        const img = variant(p.key, 'char')
         if (img) {
-          const hw = img.width * p.scale, hh = img.height * p.scale
+          const k = 1 + 0.16 * t
+          const w = p.w * k, h = p.h * k
           g.save()
-          g.globalAlpha = Math.min(1, fade * 1.6) * 0.95
+          g.globalAlpha = Math.min(1, fade * 1.6) * 0.92
           g.translate(p.x, p.y); g.rotate(p.rot)
-          g.drawImage(img, -hw / 2, -hh / 2, hw, hh)
+          g.drawImage(img, -w / 2, -h / 2, w, h)
           g.restore()
         }
       }
@@ -1462,7 +1481,7 @@
       for (let i = 0; i < orbs.length; i++) if (orbs[i]) drawXpOrb(g, orbs[i], now)
       // enemies
       const en = buckets[3]
-      for (let i = 0; i < en.length; i++) if (en[i]) drawEnemy(g, en[i], now)
+      for (let i = 0; i < en.length; i++) if (en[i]) drawEnemy(g, en[i], now, state)
       // player
       if (player && mode !== 3 && mode !== 4) drawPlayer(g, player, now, state)
     }
@@ -1483,7 +1502,8 @@
   // ── public API ────────────────────────────────────────────────────────────
   window.VoidLanceScene = {
     W: W, H: H, WORLD_W: WORLD_W, WORLD_H: WORLD_H, SCALE: SCALE,
-    SHIPS: SHIPS, BOLTS: BOLTS,
+    SHIPS: { playerLen: PLAYER_LEN, wmax: PLAYER_WMAX, tierStep: TIER_STEP, tierRanks: TIER_RANKS, enemies: ENEMY_SPECS, attract: ATTRACT, playerSprite: playerSprite, enemySprite: enemySprite, tierForState: tierForState },
+    BOLTS: BOLTS,
     mount: mount,
     draw: draw,
     // read-only diagnostics for the wiring lane's verify harness
