@@ -44,7 +44,8 @@ clipped corners, tabular pixel numerals.
     `.t-xs` (11 px), `.t-sm` (12 px), `.t-md` (14 px), `.t-lg` (16 px) — all
     Departure Mono — and `.t-display` for ElvPx10.
 - **Motion:** restrained. One staggered reveal on the title, card lift on
-  hover, a blinking low-hull label, canvas flashes/shake in the arena.
+  hover, a blinking low-hull label, canvas flashes/shake in the arena, and the
+  in-run reticle's fire kick / idle breathing on the canvas (§6.6).
   No looping decorative animation in the DOM.
 - **Not present, on purpose:** no emoji, no gradient-purple, no rounded cards
   with a coloured left stripe, no external fonts/images/requests.
@@ -396,8 +397,10 @@ VoidLanceScene.info()                    // diagnostics for verify_ui.mjs (see b
   `devicePixelRatio` (clamped 1..2) and sizes the backing store
   (`canvas.width = 1280*dpr`, `canvas.height = 1440` at dpr 2), listens for
   resize / DPR changes and `prefers-reduced-motion` changes, bakes its
-  textures (star list, nebula, glows), and kicks off the image loads. Loading is
-  async and non-blocking; `draw()` works before any image has arrived.
+  textures (star list, nebula, glows), and kicks off the image loads. It also
+  attaches the canvas pointer listeners for the reticle and aim cue (§6.6).
+  Loading is async and non-blocking; `draw()` works before any image has
+  arrived.
 - **`draw(frame, dtMs)`** — idempotent and defensive. `frame`:
 
 ```js
@@ -414,9 +417,10 @@ VoidLanceScene.info()                    // diagnostics for verify_ui.mjs (see b
   ignored. `frame.events` is consumed once per call — pass each event exactly
   once (the adapter's `events()` drains, so just forward what it returns).
 - **`info()`** — `{ mounted, dpr, scale, world, view, camera:{x,y}, reduced,
-  particles, floats, rings, assets:{name:'ok'|'pending'|'failed'} }`. Handy for
+  particles, floats, rings, assets:{name:'ok'|'pending'|'failed'},
+  reticle:{visible,x,y,target,fired,idle,shieldDown,lock,lockKind} }`. Handy for
   `verify_ui.mjs`: assert `mounted === true`, every asset `'ok'`, `dpr` as
-  expected, camera within `0..320 × 0..180`.
+  expected, camera within `0..320 × 0..180`; `reticle` is documented in §6.6.
 
 ### 6.2 Scale, camera, coordinates
 
@@ -446,7 +450,13 @@ VoidLanceScene.info()                    // diagnostics for verify_ui.mjs (see b
 - `state.sector` → **boss sprite**: `boss_1` in sector 1, `boss_2` in sector 2,
   `boss_3` in sector 3 (`enemySprite(3, sector)`; the HUD boss names in
   `content.js` are unchanged).
-- `state.player.invulnMs` (blink), `state.player.shield` (bubble when > 0).
+- `state.player.invulnMs` (blink), `state.player.shield` (bubble when > 0;
+  also dims the reticle and aim cue when `<= 0`, §6.6).
+- **Pointer (scene-owned, not in `frame`)** — `mount()` listens for
+  `pointermove` / `pointerleave` on the canvas; the pointer drives the reticle
+  and the ship's aim cue, and (while known) the player hull's facing. The aim
+  the simulation receives is still `game.js`'s `CMD_INPUT`; nothing here
+  changes gameplay. See §6.6.
 - `entities.list[]`: `kind` 0 player (`subtype` = ship 0..2, `flags` bit0 =
   invuln/dash), 1 player bullet (`subtype` 0 pulse / 1 spread / 2 rear),
   2 enemy bullet (`subtype` 0 laser / 1 radial plasma / 2 missile / 3 boss
@@ -582,6 +592,111 @@ simulation state or DOM. Coordinates are world px.
 | other | unknown | ignored |
 
 The title attract scene has its own internal emitter (no events needed).
+
+### 6.6 Reticle & aim cue (pointer feedback, no game.js changes)
+
+The canvas tracks the pointer itself so the reticle needs nothing from
+`game.js`:
+
+- **Tracking** — `mount()` attaches `pointermove`, `pointerleave` and
+  `pointercancel` listeners **on `#game-canvas`**. Each move is mapped through
+  `canvas.getBoundingClientRect()` into 1280×720 logical px (so it follows the
+  `#stage` scale, compact included) and ignored when outside 0..1280 × 0..720.
+  Pointer world position = logical pointer + camera (minus shake), used only for
+  the lock test. Because the listeners sit on the canvas, anything layered above
+  it — title / level-up / pause / summary overlays, the HUD clusters, the sound
+  button — fires `pointerleave` and hides the reticle (those DOM elements keep
+  the OS cursor).
+- **Aim vector** (visual only): `pointerWorld − player`, or `(1, 0)` — the same
+  default aim game.js sends before any pointer input — when the pointer is
+  unknown (outside the canvas / never moved). While the pointer is known the
+  player hull faces the aim vector (`playerAngle` prefers it); with no pointer
+  the old muzzle-aim / velocity facing still applies.
+- **Visibility** — drawn only when `state.mode === 1` **and** the pointer is
+  inside the canvas. Title (0), level-up (2), dead (3), victory (4), and any
+  moment the pointer leaves the canvas draw nothing; the OS cursor is the
+  pointer there.
+
+**Geometry** (logical canvas px, screen space under the pointer; constants in
+`RETICLE` in `scene.js`):
+
+| Part | Idle (free aim) | Target lock (blended by `lock` 0→1) |
+|---|---|---|
+| Ring | r **11**, stroke 1.5 px, `#3ef0e0` | r **8.6**, stroke 1.5 px, `#ffb066` (ember-hi) |
+| Cardinal ticks | 4 segments r **14→19**, stroke 2 px, cyan | r **12.6→15.8**, fade to 45 % |
+| Corner brackets | — | 4 L-brackets, half-size **14 px**, leg 5.5 px, stroke 2.1 px, ember, fade in with `lock` |
+| Centre dot | r 1.7 px, `#defffb` over a dark disc r + 2.1 px | r 2.05 px, pure white over the dark disc |
+| Soft glow | cyan radial 44 px @ 10 % | ember radial 50 px @ 22 % × lock |
+
+Every stroke is drawn three times: dark halo `rgba(2,6,9,.66)` (+2.8 px width),
+additive glow (`lighter`, +3.4 px, 24 % alpha) and the crisp core. That keeps
+it readable over bright bolts and explosions and stops it reading as an enemy
+bullet (cyan/white, geometric, never a glowing blob).
+
+**Lock test** — pointer world position within a generous radius of any enemy
+entity (kind 3, entity `x/y`): scout **24**, fighter **28**, cruiser **38**,
+boss **62** px; nearest wins → `lockKind`. `lock` blends toward 1 in ~55 ms
+(`dt / 55` per frame) and back to 0 when off target.
+
+**States & timings**
+
+| State | Trigger | Visual |
+|---|---|---|
+| fire kick | every `SHOT` event (type 0, any weapon) | base ring stays steady; the ticks nudge out **2.2 px** and a thin outer ring starts at ring + 1.6 px, expands **+5.5 px** and fades over **120 ms** (`fired` true for those 120 ms). Sustained fire pulses the reticle instead of dimming it. Reduced motion: no kick. |
+| target lock | pointer over a hostile hit circle | ring tightens + turns ember, corner brackets close in, ticks fade, centre dot goes pure white (`target` true, `lock` → 1) |
+| shield offline | `state.player.shield <= 0` | reticle and aim cue dim to **55 %** alpha and desaturate toward grey-teal (colour mixed 62 % with `128,152,154`), glow dropped — still visible (`shieldDown` true) |
+| idle findability | pointer still for **1500 ms** | ring radius ±0.9 px and alpha ±14 % on a 1.85 s sine, dot ±0.25 px (`idle` true). No pulse in reduced motion. |
+| hidden | mode ≠ 1 or pointer outside the canvas | nothing drawn, OS cursor shows |
+
+**Ship aim cue** — three small ">" chevrons ahead of the player's nose along
+the aim vector, drawn in the world pass right after the hull (so they rotate
+with aim): centres at nose + **14 / 24 / 34 px** (clear of the shield bubble),
+half-height 5.2 / 4.4 / 3.6 px, cyan `#3ef0e0` core (1.6 px) over a dark 3.6 px
+under-stroke, alpha **0.70 / 0.46 / 0.28**. They tighten 20 % and brighten 18 %
+while a target is locked, fade out as the pointer gets within 16–46 px of the
+ship, dim to 70 % when the shield is offline, and are skipped outside mode 1
+(level-up, dead, victory, title). Purely visual — the sim's aim is untouched.
+
+**OS cursor rule** (`style.css`):
+
+```css
+#stage[data-mode="1"] #game-canvas { cursor: none; }
+```
+
+Hides the OS pointer only over the live canvas. Overlays (title mode 0,
+level-up 2, dead 3, victory 4, and the pause overlay which sits on top of the
+canvas while `data-mode` stays `1`), the HUD clusters and the sound button are
+separate elements above the canvas, so they keep the normal cursor (`pointer`
+on buttons). Over a HUD cluster in mode 1 the reticle hides and the OS cursor
+shows.
+
+**`info().reticle`** — diagnostics for `verify_ui.mjs`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `visible` | bool | reticle drawn this frame (mode 1 and pointer inside the canvas) |
+| `x`, `y` | number | pointer position in logical canvas px (0..1280, 0..720); last known value even when hidden |
+| `target` | bool | pointer is over a hostile hit circle (lock) |
+| `fired` | bool | fire kick running (a SHOT event arrived within the last 120 ms) |
+| `idle` | bool | pointer still for more than 1500 ms (breathing pulse active) |
+| `shieldDown` | bool | `state.player.shield <= 0` (dimmed reticle) |
+| `lock` | number 0..1 | blended lock amount (extra field, handy for smooth assertions) |
+| `lockKind` | int | enemy kind under the pointer (0..3) or `-1` |
+
+Suggested assertions: move the mouse to a clear canvas point in `?dev=combat`
+(stay away from the HUD clusters, key strip and sound button — they are DOM
+above the canvas) → `visible === true`, `x/y` ≈ pointer, `target === false`,
+computed cursor of `#game-canvas` is `none`; park the pointer on an enemy's
+world→screen position → `target === true`, `lock > 0.8`, `lockKind` = its
+subtype; sample within ~100 ms of a shot → `fired === true`; hold still for
+1.6 s → `idle === true`; with shield at 0 → `shieldDown === true`; pause or
+leave the canvas → `visible === false`. Note that a `?dev=combat` bot levels up
+within a few seconds: mode 2 pauses the run and hides the reticle until an
+offer is chosen.
+
+Review stills: `web/screenshots/ui-reticle.png` (locked + fire-kick frame at
+1280×720) and `ui-reticle-states.png` (zoomed free aim / lock / kick / shield
+offline / idle / ship cue).
 
 ---
 

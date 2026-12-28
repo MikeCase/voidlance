@@ -21,7 +21,7 @@ Blood→wasm template).
 | Battery printout | `blood test --show-output -k battery` |
 | Types / lints | `blood check` · `blood lint` |
 | wasm ABI verify (node, 413 checks) | `node tools/verify_wasm.mjs` |
-| Browser UI verify (headless Chromium, 234 checks) | `cd web && node verify_ui.mjs` |
+| Browser UI verify (headless Chromium, 247 checks) | `cd web && node verify_ui.mjs` |
 
 `blood` lives in `~/.blood/bin` (prepend to PATH if missing); `build.sh` falls
 back to it. Serve the page over HTTP, not `file://`.
@@ -59,6 +59,11 @@ back to it. Serve the page over HTTP, not `file://`.
   64 ms chunks, best-offer pick, no rerolls) and hand the sim clock back so
   the run stays live; `window.__voidlance` is the `verify_ui.mjs` test surface.
   `verify_ui.mjs` writes `web/screenshots/dev-*.png` and `mobile.png`.
+  It also asserts the §6.6 reticle via `info().reticle` (pointer tracking, enemy
+  lock/lockKind, fire kick, idle breathing, shieldDown on the low-hull save,
+  pause/HUD-overlap hiding, hidden on title) and the cursor rule: computed
+  cursor `none` on `#game-canvas` in mode 1, OS cursor on the title and over
+  the HUD clusters (the aim-cue chevrons themselves are not exposed in `info()`).
 - `tools/verify_wasm.mjs` (Lane A); `tools/prep_assets.py`, `tools/ASSETS.md`,
   `tools/contact_sheets/` (Lane B). `CONTRACT.md` is the orchestrator's file.
 

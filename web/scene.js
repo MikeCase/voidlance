@@ -227,7 +227,14 @@
     dmgVig: -1e9, shieldFlashAt: -1e9, levelFlashAt: -1e9,
     attractNext: 0, attractAcc: 0,
     stars: null, shootSeed: 0,
-    glow: {}, nebula: null, vig: null
+    glow: {}, nebula: null, vig: null,
+    // pointer tracker (logical canvas px) + reticle / aim-cue state
+    pointer: { in: false, x: 0, y: 0, movedAt: -1e9 },
+    reticle: {
+      visible: false, mode: -1, x: 0, y: 0, target: false, fired: false, idle: false, shieldDown: false,
+      firedAt: -1e9, lock: 0, lockKind: -1,
+      aim: { dx: 1, dy: 0, ang: 0, dist: 0, has: false }
+    }
   }
 
   // ── small utils ───────────────────────────────────────────────────────────
@@ -362,6 +369,28 @@
         if (V._mq.addEventListener) V._mq.addEventListener('change', readReduced)
       } catch (err) { V._mq = null }
     }
+    // Pointer tracking for the reticle and the aim cue. Listeners live on the
+    // canvas, so anything layered above it (overlays, HUD clusters, the sound
+    // button) fires pointerleave and hides the reticle with no help from game.js.
+    if (!V._onPointerMove && canvas.addEventListener) {
+      V._onPointerMove = (e) => {
+        const cv = V.canvas
+        if (!cv) return
+        const r = cv.getBoundingClientRect()
+        if (!(r.width > 0 && r.height > 0)) return
+        const lx = (e.clientX - r.left) * (W / r.width)
+        const ly = (e.clientY - r.top) * (H / r.height)
+        const p = V.pointer
+        if (lx < 0 || ly < 0 || lx > W || ly > H) { p.in = false; return }
+        const moved = !p.in || Math.abs(lx - p.x) > 0.5 || Math.abs(ly - p.y) > 0.5
+        p.x = lx; p.y = ly; p.in = true
+        if (moved) p.movedAt = V.now
+      }
+      V._onPointerLeave = () => { V.pointer.in = false }
+      canvas.addEventListener('pointermove', V._onPointerMove, { passive: true })
+      canvas.addEventListener('pointerleave', V._onPointerLeave, { passive: true })
+      canvas.addEventListener('pointercancel', V._onPointerLeave, { passive: true })
+    }
     V.lastMode = -1
     return true
   }
@@ -487,6 +516,7 @@
       const hasXY = x !== 0 || y !== 0
       switch (t) {
         case 0: { // SHOT — muzzle flash; remember aim from the muzzle offset
+          V.reticle.firedAt = now
           if (player && (a === 0 || a === 1 || a === 2)) {
             const dx = x - player.x, dy = y - player.y
             if (dx * dx + dy * dy > 4) {
@@ -743,7 +773,28 @@
     return d
   }
 
+  // Pointer → world aim vector (visual only; game.js still drives the sim's
+  // aim). Falls back to (1, 0) — the default aim game.js sends before any
+  // pointer input — when the pointer has not been seen.
+  function aimVector(p) {
+    const px = +p.x || 0, py = +p.y || 0
+    if (V.pointer.in) {
+      const dx = V.pointer.x + V.cam.x - px, dy = V.pointer.y + V.cam.y - py
+      const d = Math.hypot(dx, dy)
+      if (d > 4) return { dx: dx / d, dy: dy / d, ang: Math.atan2(dy, dx), dist: d, has: true }
+    }
+    return { dx: 1, dy: 0, ang: 0, dist: 0, has: false }
+  }
+
   function playerAngle(p, now, state) {
+    // the ship faces the pointer whenever the scene knows where it is
+    if (V.pointer.in) {
+      const dx = V.pointer.x + V.cam.x - (+p.x || 0), dy = V.pointer.y + V.cam.y - (+p.y || 0)
+      if (dx * dx + dy * dy > 36) {
+        V.playerAngle = Math.atan2(dy, dx) + PI / 2
+        return V.playerAngle
+      }
+    }
     if (now - V.aimAt < 420) return V.aimAngle
     const sp = Math.hypot(+p.vx || 0, +p.vy || 0)
     if (sp > 0.5) V.playerAngle = Math.atan2(p.vy, p.vx) + PI / 2
@@ -759,6 +810,228 @@
       x: Math.round(Math.sin(now * 0.091 + 1.3) * a + Math.sin(now * 0.157) * a * 0.5),
       y: Math.round(Math.cos(now * 0.083 + 0.7) * a + Math.sin(now * 0.173 + 2) * a * 0.5)
     }
+  }
+
+  // ── reticle & aim cue ─────────────────────────────────────────────────────
+  // Geometry, timings and states for the in-canvas targeting reticle. All
+  // numbers are logical canvas px / ms. See UI-CONTRACT.md "Reticle & aim cue".
+  const RETICLE = {
+    ring: 11,                  // idle ring radius
+    ringLock: 8.6,             // ring radius when a target is locked
+    tickA: 14,                 // cardinal tick start radius (idle)
+    tickB: 19,                 // cardinal tick end radius (idle)
+    kickMs: 120,               // fire-kick duration after a SHOT event
+    kickPx: 2.2,               // how far the cardinal ticks kick outward
+    kickRing: 5.5,             // extra ring travel of the fading kick ring
+    idleMs: 1500,              // pointer stillness before the breathing pulse begins
+    bracket: 14,               // lock corner-bracket half-size
+    bracketLeg: 5.5,           // bracket leg length
+    lockR: [24, 28, 38, 62],   // generous "on target" radius per enemy kind (scout..boss)
+    cue: [14, 24, 34],         // aim chevrons: px ahead of the player's nose (clears the shield bubble)
+    cueAlpha: [0.7, 0.46, 0.28],
+    cueSize: [5.2, 4.4, 3.6]
+  }
+
+  function mixRgb3(a, b, t) {
+    return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+  }
+
+  // Per-frame reticle state, resolved once the camera for this frame is known.
+  function updateReticle(now, dt, state, mode, buckets, cam, sh, player) {
+    const R = V.reticle
+    const p = V.pointer
+    R.mode = mode
+    R.x = p.x; R.y = p.y
+    R.visible = mode === 1 && p.in
+    // pointer → world (the reticle is drawn in screen space under the pointer;
+    // world coords are only needed for the target-lock test)
+    const wx = p.x + cam.x - sh.x, wy = p.y + cam.y - sh.y
+    let target = false, kind = -1
+    if (R.visible) {
+      const en = buckets[3]
+      let best = 1e18
+      for (let i = 0; i < en.length; i++) {
+        const e = en[i]
+        if (!e) continue
+        const k = clamp(e.subtype | 0, 0, 3)
+        const rr = RETICLE.lockR[k]
+        const dx = (+e.x || 0) - wx, dy = (+e.y || 0) - wy
+        const d2 = dx * dx + dy * dy
+        if (d2 <= rr * rr && d2 < best) { best = d2; target = true; kind = k }
+      }
+    }
+    R.target = target
+    R.lockKind = kind
+    if (!R.visible) { R.lock = 0; R.idle = false; R.fired = false }
+    else {
+      const step = dt > 0 ? Math.min(1, dt / 55) : 0
+      R.lock += ((target ? 1 : 0) - R.lock) * step
+      if (!target && R.lock < 0.01) R.lock = 0
+      const since = now - R.firedAt
+      R.fired = since >= 0 && since < RETICLE.kickMs
+      R.idle = (now - p.movedAt) > RETICLE.idleMs
+    }
+    R.shieldDown = !!(state && state.player && (+state.player.shield || 0) <= 0)
+    const aim = player ? aimVector(player) : { dx: 1, dy: 0, ang: 0, dist: 0, has: false }
+    R.aim.dx = aim.dx; R.aim.dy = aim.dy; R.aim.ang = aim.ang; R.aim.dist = aim.dist; R.aim.has = aim.has
+  }
+
+  // Screen-space reticle drawn under the pointer while a run is live (mode 1).
+  //   free aim        cyan ring + 4 cardinal ticks + cyan-white centre dot
+  //   target lock     ring tightens, turns ember and 4 corner brackets close in
+  //   shield offline  everything dims and desaturates (never hidden)
+  //   fire kick       ring / ticks snap outward and fade over 120 ms after SHOT
+  //   idle            gentle breathing pulse after 1.5 s without pointer motion
+  // Every stroke is drawn three times: dark halo, soft additive glow, crisp core.
+  function drawReticle(g, now) {
+    const R = V.reticle
+    if (!R.visible) return
+    const lk = R.lock
+    const shieldDown = R.shieldDown
+    const on = shieldDown ? 0.55 : 1
+    let col = mixRgb3([62, 240, 224], [255, 176, 102], lk)
+    let dot = mixRgb3([222, 255, 251], [255, 255, 255], lk)
+    if (shieldDown) { col = mixRgb3(col, [128, 152, 154], 0.62); dot = mixRgb3(dot, [150, 170, 172], 0.5) }
+    // fire kick: the base ring stays put and keeps its weight (sustained fire
+    // must never dim the reticle); instead the ticks nudge out 2 px and a thin
+    // outer ring expands and fades over 120 ms after every SHOT event.
+    let kick = 0, kickK = -1
+    const since = now - R.firedAt
+    if (!V.reduced && since >= 0 && since < RETICLE.kickMs) {
+      kickK = since / RETICLE.kickMs
+      kick = RETICLE.kickPx * easeOut(kickK)
+    }
+    let brR = 0, brA = 1, brB = 0
+    if (R.idle && !V.reduced) {
+      brB = 0.5 + 0.5 * Math.sin(now * 0.0034)
+      brR = 0.9 * brB * (1 - lk * 0.5)
+      brA = 1 + 0.14 * brB
+    }
+    const ringR = lerp(RETICLE.ring, RETICLE.ringLock, lk) + brR
+    const tickA = lerp(RETICLE.tickA, 12.6, lk) + kick + brR * 0.6
+    const tickB = lerp(RETICLE.tickB, 15.8, lk) + kick + brR * 0.6
+    const alpha = clamp((0.86 + 0.14 * lk) * brA * on, 0, 1)
+    const rgb = Math.round(col[0]) + ',' + Math.round(col[1]) + ',' + Math.round(col[2])
+    const drgb = Math.round(dot[0]) + ',' + Math.round(dot[1]) + ',' + Math.round(dot[2])
+
+    g.save()
+    g.translate(R.x, R.y)
+    g.lineCap = 'round'
+    g.lineJoin = 'round'
+    const stroke = (pathFn, width, a, glow) => {
+      if (a <= 0.015) return
+      g.globalCompositeOperation = 'source-over'
+      g.strokeStyle = 'rgba(2,6,9,' + (0.66 * Math.min(1, a * 1.25)).toFixed(3) + ')'
+      g.lineWidth = width + 2.8
+      g.beginPath(); pathFn(); g.stroke()
+      if (glow > 0.01) {
+        g.globalCompositeOperation = 'lighter'
+        g.strokeStyle = 'rgb(' + rgb + ')'
+        g.globalAlpha = a * 0.24 * glow
+        g.lineWidth = width + 3.4
+        g.beginPath(); pathFn(); g.stroke()
+        g.globalAlpha = 1
+      }
+      g.globalCompositeOperation = 'source-over'
+      g.strokeStyle = 'rgb(' + rgb + ')'
+      g.globalAlpha = a
+      g.lineWidth = width
+      g.beginPath(); pathFn(); g.stroke()
+      g.globalAlpha = 1
+    }
+
+    // faint field glow behind the reticle (ember when locked, cyan otherwise)
+    g.globalCompositeOperation = 'lighter'
+    if (lk > 0.02) {
+      g.globalAlpha = 0.22 * lk * on
+      g.drawImage(V.glow.ember, -25, -25, 50, 50)
+    } else if (!shieldDown) {
+      g.globalAlpha = 0.10
+      g.drawImage(V.glow.player, -22, -22, 44, 44)
+    }
+    g.globalAlpha = 1
+
+    // ring
+    stroke(() => { g.arc(0, 0, ringR, 0, TAU) }, 1.5, alpha, 1)
+    // fire kick: fading outer ring
+    if (kickK >= 0) {
+      const kr = ringR + 1.6 + RETICLE.kickRing * easeOut(kickK)
+      stroke(() => { g.arc(0, 0, kr, 0, TAU) }, 1.3, alpha * (1 - kickK) * 0.85, 0.6)
+    }
+    // 4 cardinal ticks (fade as the lock brackets take over)
+    const tickAl = alpha * (1 - 0.55 * lk)
+    for (let k = 0; k < 4; k++) {
+      const a = k * PI / 2
+      const cx = Math.cos(a), sy = Math.sin(a)
+      stroke(() => { g.moveTo(cx * tickA, sy * tickA); g.lineTo(cx * tickB, sy * tickB) }, 2, tickAl, 0.8)
+    }
+    // lock: four corner brackets (L shapes) fade in with the lock blend
+    if (lk > 0.02) {
+      const b = RETICLE.bracket + kick * 0.5 + brR * 0.5
+      const leg = RETICLE.bracketLeg
+      const la = alpha * lk
+      for (let sx = -1; sx <= 1; sx += 2) {
+        for (let sy = -1; sy <= 1; sy += 2) {
+          stroke(() => {
+            g.moveTo(sx * (b - leg), sy * b)
+            g.lineTo(sx * b, sy * b)
+            g.lineTo(sx * b, sy * (b - leg))
+          }, 2.1, la, 1)
+        }
+      }
+    }
+    // centre dot with its own dark ring so it survives bright pixels
+    g.globalCompositeOperation = 'source-over'
+    const dr = 1.7 + 0.35 * lk + (R.idle && !V.reduced ? 0.25 * brB : 0)
+    g.globalAlpha = Math.min(1, alpha + 0.12)
+    g.fillStyle = 'rgba(2,6,9,0.7)'
+    g.beginPath(); g.arc(0, 0, dr + 2.1, 0, TAU); g.fill()
+    g.fillStyle = 'rgb(' + drgb + ')'
+    g.beginPath(); g.arc(0, 0, dr, 0, TAU); g.fill()
+    g.restore()
+  }
+
+  // Ship aim cue: three small chevrons ahead of the nose along the aim vector
+  // (world space, same pass as the ship). Cyan and low-alpha so it reads as an
+  // instrument, not a shot. They tighten and brighten on a lock, fade when the
+  // pointer is almost on top of the ship, and dim with the shield.
+  function drawAimCue(g, p, look, now) {
+    const R = V.reticle
+    if (R.mode !== 1) return
+    const aim = R.aim
+    const x = +p.x || 0, y = +p.y || 0
+    const half = look.h * 0.5
+    const lk = R.lock
+    let near = 1
+    if (aim.has) near = clamp((aim.dist - 16) / 30, 0, 1)
+    if (near <= 0.02) return
+    const dim = R.shieldDown ? 0.7 : 1
+    const tight = 1 - 0.2 * lk
+    const core = lk > 0.5 ? '168,255,244' : '62,240,224'
+    g.save()
+    g.translate(x, y)
+    g.rotate(aim.ang)
+    g.lineCap = 'round'
+    g.lineJoin = 'round'
+    for (let i = 0; i < RETICLE.cue.length; i++) {
+      const d = half + RETICLE.cue[i] * tight
+      const size = RETICLE.cueSize[i]
+      const a = clamp(RETICLE.cueAlpha[i] * near * dim * (1 + 0.18 * lk), 0, 1)
+      if (a <= 0.02) continue
+      g.strokeStyle = 'rgba(2,6,9,' + Math.min(1, a * 0.95).toFixed(3) + ')'
+      g.lineWidth = 3.6
+      g.beginPath()
+      g.moveTo(d - 2.8, -size); g.lineTo(d, 0); g.lineTo(d - 2.8, size)
+      g.stroke()
+      g.strokeStyle = 'rgb(' + core + ')'
+      g.lineWidth = 1.6
+      g.globalAlpha = a
+      g.beginPath()
+      g.moveTo(d - 2.8, -size); g.lineTo(d, 0); g.lineTo(d - 2.8, size)
+      g.stroke()
+      g.globalAlpha = 1
+    }
+    g.restore()
   }
 
   // ── background ────────────────────────────────────────────────────────────
@@ -1082,6 +1355,9 @@
     // shield bubble: only while the shield holds (i-frames use the blink above)
     const shield = state && state.player ? +state.player.shield || 0 : 0
     if (shield > 0) drawShieldBubble(g, x, y, Math.max(32, look.h * 0.5 + 5), now, state)
+
+    // directional aim cue from the nose (mode 1 only, behind overlays)
+    drawAimCue(g, p, look, now)
   }
 
   // ── projectiles ───────────────────────────────────────────────────────────
@@ -1461,6 +1737,7 @@
     update(dt, now, state, ents, player)
     const cam = computeCamera(now, state, player, mode)
     const sh = shakeOffset(now)
+    updateReticle(now, dt, state, mode, buckets, cam, sh, player)
 
     // ── render ──
     g.setTransform(V.dpr, 0, 0, V.dpr, 0, 0)
@@ -1495,6 +1772,7 @@
 
     g.restore()
 
+    drawReticle(g, now)
     drawScreenFx(g, now, state, mode)
     V.lastNow = now
   }
@@ -1514,7 +1792,19 @@
         mounted: V.mounted, dpr: V.dpr, scale: SCALE, world: [WORLD_W, WORLD_H], view: [W, H],
         camera: { x: V.cam.x, y: V.cam.y }, reduced: V.reduced,
         particles: V.parts.length, floats: V.floats.length, rings: V.rings.length,
-        assets: assets
+        assets: assets,
+        // reticle / aim-cue state (logical canvas px + booleans)
+        reticle: {
+          visible: V.reticle.visible,
+          x: Math.round(V.reticle.x * 10) / 10,
+          y: Math.round(V.reticle.y * 10) / 10,
+          target: V.reticle.target,
+          fired: V.reticle.fired,
+          idle: V.reticle.idle,
+          shieldDown: V.reticle.shieldDown,
+          lock: Math.round(V.reticle.lock * 1000) / 1000,
+          lockKind: V.reticle.lockKind
+        }
       }
     }
   }

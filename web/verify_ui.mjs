@@ -362,6 +362,141 @@ async function waitDashReady(page, timeoutMs = 4500) {
   return -1
 }
 
+// ── §6.6 reticle helpers (UI-CONTRACT: Reticle & aim cue) ────────────────────
+const reticleOf = (page) => page.evaluate(() => window.VoidLanceScene.info().reticle)
+
+// Move the pointer to logical canvas coords (1280×720), through the canvas rect
+// (so it follows the stage scale).
+async function moveCanvas(page, lx, ly) {
+  const pt = await page.evaluate(([x, y]) => {
+    const r = document.getElementById('game-canvas').getBoundingClientRect()
+    return { x: r.left + x * r.width / 1280, y: r.top + y * r.height / 720 }
+  }, [lx, ly])
+  await page.mouse.move(pt.x, pt.y)
+  return pt
+}
+
+// Pick a logical canvas point in the clear band (below the HUD row, above the
+// key strip / sound button) that is well outside every enemy lock radius
+// (24 / 28 / 38 / 62 px).
+async function emptyCanvasPoint(page) {
+  return page.evaluate(() => {
+    const st = window.VoidLanceAdapter.read()
+    if (!st || st.mode !== 1) return { x: 640, y: 420 }
+    const camX = Math.min(320, Math.max(0, st.player.x - 640))
+    const camY = Math.min(180, Math.max(0, st.player.y - 360))
+    const ens = []
+    for (const e of window.VoidLanceAdapter.entities().list) if (e.kind === 3) ens.push({ x: e.x - camX, y: e.y - camY })
+    let best = null, bs = -1e9
+    for (let y = 120; y <= 636; y += 36) {
+      for (let x = 64; x <= 1216; x += 36) {
+        let m = 1e9
+        for (const e of ens) m = Math.min(m, Math.hypot(e.x - x, e.y - y))
+        if (m < 90) continue
+        const score = Math.min(m, 220) - 0.04 * Math.hypot(x - 640, y - 400)
+        if (score > bs) { bs = score; best = { x, y } }
+      }
+    }
+    return best || { x: 640, y: 420 }
+  })
+}
+
+// Follow a live enemy with the pointer until the reticle lock engages on it:
+// target true, lock > 0.8, lockKind = the kind of an enemy that is really
+// inside its lock radius of the pointer's world position. Settles level-up
+// overlays (mode 2 hides the reticle) and retries because enemies move.
+async function hoverEnemy(page, timeoutMs = 6000) {
+  const t0 = Date.now()
+  let last = null
+  while (Date.now() - t0 < timeoutMs) {
+    const probe = await page.evaluate(() => {
+      const st = window.VoidLanceAdapter.read()
+      if (!st) return { mode: -1 }
+      if (st.mode !== 1) return { mode: st.mode }
+      const camX = Math.min(320, Math.max(0, st.player.x - 640))
+      const camY = Math.min(180, Math.max(0, st.player.y - 360))
+      let best = null, bd = Infinity
+      for (const e of window.VoidLanceAdapter.entities().list) {
+        if (e.kind !== 3) continue
+        const sx = e.x - camX, sy = e.y - camY
+        if (sx < 30 || sx > 1250 || sy < 100 || sy > 640) continue // on-screen, clear of the HUD DOM
+        const d = (sx - 640) ** 2 + (sy - 360) ** 2
+        if (d < bd) { bd = d; best = { x: sx, y: sy, subtype: e.subtype } }
+      }
+      const r = document.getElementById('game-canvas').getBoundingClientRect()
+      return { mode: 1, best, rect: { l: r.left, t: r.top, w: r.width, h: r.height } }
+    })
+    if (probe.mode === 2) { await page.keyboard.press('1'); await sleep(110); continue }
+    if (probe.mode !== 1) return { ok: false, mode: probe.mode }
+    if (!probe.best) { await sleep(60); continue }
+    await page.mouse.move(probe.rect.l + probe.best.x * probe.rect.w / 1280, probe.rect.t + probe.best.y * probe.rect.h / 720)
+    await sleep(35)
+    const conf = await page.evaluate(([sx, sy]) => {
+      const st = window.VoidLanceAdapter.read()
+      if (!st || st.mode !== 1) return { mode: st ? st.mode : -1 }
+      const i = window.VoidLanceScene.info().reticle
+      const camX = Math.min(320, Math.max(0, st.player.x - 640))
+      const camY = Math.min(180, Math.max(0, st.player.y - 360))
+      const wx = sx + camX, wy = sy + camY
+      const R = [24, 28, 38, 62]
+      let match = -1, kind = -1
+      for (const e of window.VoidLanceAdapter.entities().list) {
+        if (e.kind !== 3) continue
+        const k = Math.max(0, Math.min(3, e.subtype | 0))
+        const dx = e.x - wx, dy = e.y - wy
+        if (dx * dx + dy * dy <= R[k] * R[k]) { match = k; kind = e.subtype; break }
+      }
+      return { mode: 1, target: i.target, lock: i.lock, lockKind: i.lockKind, visible: i.visible, match, kind, x: i.x, y: i.y }
+    }, [probe.best.x, probe.best.y])
+    if (conf.mode === 2) { await page.keyboard.press('1'); await sleep(110); continue }
+    if (conf.mode !== 1) return { ok: false, mode: conf.mode }
+    last = { ...conf, at: probe.best }
+    if (conf.visible && conf.target === true && conf.lock > 0.8 && conf.match >= 0 && conf.lockKind === conf.match) {
+      return { ok: true, lock: conf.lock, lockKind: conf.lockKind, kind: conf.kind, ms: Date.now() - t0, x: conf.x, y: conf.y }
+    }
+  }
+  return { ok: false, ...(last || {}) }
+}
+
+// Hold the pointer still on an empty canvas point: samples the fire kick
+// (`fired` pulses on every SHOT event) and the idle breathing flag (`idle`
+// after 1500 ms still). A level-up overlay hides the reticle and restarts the
+// stillness timer, so settle it and re-point.
+async function holdAndSample(page, pt, totalMs = 4200) {
+  let bump = 0
+  await moveCanvas(page, pt.x + 1, pt.y)
+  const t0 = Date.now()
+  let first = null, hits = 0, samples = 0, idleSeen = false, idleAt = -1
+  while (Date.now() - t0 < totalMs) {
+    const r = await page.evaluate(() => {
+      const st = window.VoidLanceAdapter.read()
+      const i = window.VoidLanceScene.info().reticle
+      return { mode: st ? st.mode : -1, fired: i.fired, idle: i.idle, visible: i.visible, x: i.x, y: i.y }
+    })
+    if (r.mode === 2) {
+      await page.keyboard.press('1'); await sleep(110)
+      bump = bump ? 0 : 1
+      await moveCanvas(page, pt.x + 1 + bump * 2, pt.y)
+      await sleep(40)
+      continue
+    }
+    if (r.mode !== 1) break
+    if (!r.visible) {
+      bump = bump ? 0 : 1
+      await moveCanvas(page, pt.x + 1 + bump * 2, pt.y)
+      await sleep(40)
+      continue
+    }
+    if (first === null) first = r
+    samples += 1
+    if (r.fired) hits += 1
+    if (r.idle && !idleSeen) { idleSeen = true; idleAt = Date.now() - t0 }
+    if (idleSeen && hits >= 2) break
+    await sleep(22)
+  }
+  return { first, hits, samples, idleSeen, idleAt, total: Date.now() - t0 }
+}
+
 // Put the mouse on the canvas along a world-space direction from the ship, so
 // the aim vector game.js derives equals that direction.
 async function pointAt(page, dx, dy, maxDist = 220) {
@@ -850,45 +985,66 @@ try {
     const bulletL = await waitBulletVx(page, aimLeft.expectVx, 3000)
     check('mouse aim steers auto-fire toward the cursor', bulletL >= 0, `${bulletL} ms, side=${aimLeft.expectVx}`)
 
-    // dash: Space with no keys dashes along the aim; cooldown, i-frames, HUD
-    await settleLevelup(page)
-    const preDash = await snapOf(page)
-    await page.keyboard.press('Space')
-    await sleep(70)
-    let dashS = await snapOf(page)
+    // dash: Space with no keys dashes along the aim; cooldown, i-frames, HUD.
+    // Poll for the first frame with the cooldown running (a stalled frame must
+    // not turn into a missed dash) and retry once if a level-up swallowed Space.
+    const pressSpaceForDash = async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await settleLevelup(page)
+        const pre = await snapOf(page)
+        if (pre.mode !== 1) continue
+        await page.keyboard.press('Space')
+        for (let i = 0; i < 18; i++) {
+          await sleep(22)
+          const z = await snapOf(page)
+          if (z.player.dashCdMs > 0) return { pre, z }
+        }
+        await settleLevelup(page)
+      }
+      return { pre: null, z: await snapOf(page) }
+    }
+    const dashTry = await pressSpaceForDash()
+    const preDash = dashTry.pre
+    const dashS = dashTry.z
     let dashD = (await both(page)).d
     const dashAudio = await audioEventsOf(page)
-    check('Space dashes: cooldown starts near 2200 ms and i-frames are up', preDash.mode === 1 && dashS.player.dashCdMs > 1850 && dashS.player.dashCdMs <= 2200 && dashS.player.dashCdMaxMs === 2200 && dashS.player.invulnMs > 0 && preDash.player.dashCdMs === 0, show({ cd: dashS.player.dashCdMs, inv: dashS.player.invulnMs }))
+    check('Space dashes: cooldown starts near 2200 ms and i-frames are up', !!preDash && preDash.mode === 1 && dashS.player.dashCdMs > 1850 && dashS.player.dashCdMs <= 2200 && dashS.player.dashCdMaxMs === 2200 && dashS.player.invulnMs > 0 && preDash.player.dashCdMs === 0, show({ cd: dashS.player.dashCdMs, inv: dashS.player.invulnMs }))
     check('HUD during dash: dash-ready class off, readout in seconds', dashD.vitals.dashReady === false && /^\d\.\dS$/.test(dashD.vitals.dashState) && parseFloat(dashD.vitals.dashFill) < 100, `${dashD.vitals.dashState} ${dashD.vitals.dashFill}`)
     check('dash hook played', dashAudio.includes('dash'))
     const dashReadyIn = await waitDashReady(page, 4500)
     const afterDash = await both(page)
     check('dash cooldown ends (~2.2 s): READY + dash-ready class back', dashReadyIn >= 0 && afterDash.s.player.dashCdMs === 0 && afterDash.r.player.dashCdMs === 0 && afterDash.d.vitals.dashReady === true && afterDash.d.vitals.dashState === 'READY' && afterDash.d.vitals.dashFill === '100%', `${dashReadyIn} ms`)
 
-    // dash follows the thrust vector (analog move vector), not raw world axes
-    const thrustDash = async (aimDx, aimDy, key) => {
-      for (let attempt = 0; attempt < 3; attempt++) {
+    // dash follows the thrust vector (analog move vector), not raw world axes.
+    // Headless frame stalls can shorten a wall-clock window (sim time is
+    // dropped past the 4-tick catch-up), so a window that comes up short is
+    // re-measured after the cooldown instead of failing the check on one hitch.
+    const thrustDash = async (aimDx, aimDy, key, pass) => {
+      let lastTry = null
+      for (let attempt = 1; attempt <= 4; attempt++) {
         await settleLevelup(page)
+        if ((await waitDashReady(page, 5000)) < 0) break
         await pointAt(page, aimDx, aimDy)
-        if ((await settleLevelup(page)) !== 1) return { dx: 0, dy: 0, cd: 0, mode: 2 }
+        if ((await settleLevelup(page)) !== 1) continue
         const a = await snapOf(page)
         await page.keyboard.down(key)
         await sleep(40)
         await page.keyboard.press('Space')
-        await sleep(210)
+        await sleep(220)
         await page.keyboard.up(key)
-        await sleep(40)
+        await sleep(50)
         const z = await snapOf(page)
         if (z.mode === 2) { await settleLevelup(page); continue }
-        return { dx: z.player.x - a.player.x, dy: z.player.y - a.player.y, cd: z.player.dashCdMs, mode: z.mode }
+        const res = { dx: z.player.x - a.player.x, dy: z.player.y - a.player.y, cd: z.player.dashCdMs, mode: z.mode, attempt }
+        lastTry = res
+        if (pass(res)) return res
       }
-      return { dx: 0, dy: 0, cd: 0, mode: 2 }
+      return lastTry || { dx: 0, dy: 0, cd: 0, mode: -1, attempt: 0 }
     }
-    const td = await thrustDash(1, 0, 'w') // aim +x, thrust forward
-    check('dash travels along the thrust vector: aim +x, W + Space bursts +x (~120 px, no y) and sets the cooldown', td.dx > 85 && Math.abs(td.dy) < 14 && td.cd > 0, `dx=${td.dx.toFixed(1)} dy=${td.dy.toFixed(1)} cd=${td.cd}`)
-    await waitDashReady(page, 4500)
-    const te = await thrustDash(0, -1, 's') // aim −y, thrust away from the aim
-    check('dash follows thrust away from the aim too: aim −y, S + Space bursts +y', te.dy > 80 && Math.abs(te.dx) < 16, `dx=${te.dx.toFixed(1)} dy=${te.dy.toFixed(1)}`)
+    const td = await thrustDash(1, 0, 'w', (x) => x.dx > 85 && Math.abs(x.dy) < 14 && x.cd > 0) // aim +x, thrust forward
+    check('dash travels along the thrust vector: aim +x, W + Space bursts +x (~120 px, no y) and sets the cooldown', td.dx > 85 && Math.abs(td.dy) < 14 && td.cd > 0, `dx=${td.dx.toFixed(1)} dy=${td.dy.toFixed(1)} cd=${td.cd} (attempt ${td.attempt})`)
+    const te = await thrustDash(0, -1, 's', (x) => x.dy > 80 && Math.abs(x.dx) < 16) // aim −y, thrust away from the aim
+    check('dash follows thrust away from the aim too: aim −y, S + Space bursts +y', te.dy > 80 && Math.abs(te.dx) < 16, `dx=${te.dx.toFixed(1)} dy=${te.dy.toFixed(1)} (attempt ${te.attempt})`)
 
     // aim at the nearest enemy and farm kills
     const farm = await farmUntil(page, (st) => st.kills >= 5 && st.creditsEarned >= 10, 15000)
@@ -1234,6 +1390,10 @@ try {
     await sleep(360)
     const c1 = await canvasStats(page)
     check('?dev=title: attract scene animating', c0.nonblank > 2000 && c0.cyan > 40 && c1.hash !== c0.hash)
+    await page.mouse.move(640, 420) // over the title overlay, which sits above the canvas
+    await sleep(120)
+    const titleRet = await page.evaluate(() => ({ ret: window.VoidLanceScene.info().reticle, cursor: getComputedStyle(document.getElementById('game-canvas')).cursor, mode: window.__voidlance.adapter.read().mode }))
+    check('?dev=title: reticle not visible on the title (mode 0) and the canvas keeps the OS cursor (computed cursor is not none)', titleRet.mode === 0 && titleRet.ret.visible === false && titleRet.cursor !== 'none', show({ visible: titleRet.ret.visible, cursor: titleRet.cursor }))
     await shot(page, 'dev-title.png')
     checkClean('?dev=title', pg.diag)
     await pg.context.close()
@@ -1265,6 +1425,76 @@ try {
     await sleep(600)
     const sAfter = await snapOf(page)
     check('?dev=combat: sim keeps running live after the scenario (clock continues)', sAfter.mode === 1 && sAfter.runTimeMs > run0 + 350 && sAfter.runTimeMs < run0 + 1500, `runMs ${run0}→${sAfter.runTimeMs}`)
+
+    // ── §6.6 reticle, cursor & aim-feedback diagnostics ────────────────────
+    await settleLevelup(page)
+    await moveCanvas(page, 640, 420) // clear canvas point: HUD clusters / key strip / sound button sit above it
+    await sleep(100)
+    let ret = await reticleOf(page)
+    const curRun = await page.evaluate(() => getComputedStyle(document.getElementById('game-canvas')).cursor)
+    check('reticle: pointer on a clear canvas point → visible, x/y = pointer logical px (640, 420) ±2, target false, lock 0, lockKind -1', ret.visible === true && Math.abs(ret.x - 640) <= 2 && Math.abs(ret.y - 420) <= 2 && ret.target === false && ret.lock === 0 && ret.lockKind === -1, show(ret))
+    check('reticle: OS cursor hidden over the live canvas (computed cursor none); shield online → shieldDown false', curRun === 'none' && ret.shieldDown === false, `cursor=${curRun} shieldDown=${ret.shieldDown}`)
+    await moveCanvas(page, 760, 468)
+    await sleep(100)
+    ret = await reticleOf(page)
+    check('reticle: x/y track the pointer to a second point (760, 468) ±2 px', ret.visible === true && Math.abs(ret.x - 760) <= 2 && Math.abs(ret.y - 468) <= 2, `${ret.x},${ret.y}`)
+
+    // hover a live enemy → target lock
+    const hov = await hoverEnemy(page, 7000)
+    check('reticle: hovering a live enemy locks on (target true, lock > 0.8, lockKind = the kind of the enemy under the pointer)', hov.ok === true && hov.lock > 0.8 && hov.lockKind >= 0 && hov.lockKind <= 3 && hov.lockKind === hov.kind, hov.ok ? `lock=${hov.lock} lockKind=${hov.lockKind} (${['scout', 'fighter', 'cruiser', 'boss'][hov.lockKind]}) in ${hov.ms} ms` : show(hov))
+
+    // move off the enemies onto empty space → the lock releases (a level-up may
+    // open mid-wait: settle it and re-point on the empty spot)
+    let empty = { x: 640, y: 420 }
+    let relOk = false, relDetail = null
+    for (let i = 0; i < 12 && !relOk; i++) {
+      await settleLevelup(page)
+      empty = await emptyCanvasPoint(page)
+      await moveCanvas(page, empty.x, empty.y)
+      await sleep(340)
+      const r2 = await page.evaluate(() => ({ mode: window.VoidLanceAdapter.read().mode, ret: window.VoidLanceScene.info().reticle }))
+      relDetail = { at: empty, mode: r2.mode, target: r2.ret.target, lock: r2.ret.lock, lockKind: r2.ret.lockKind, visible: r2.ret.visible }
+      if (r2.mode !== 1) continue
+      if (r2.ret.visible === true && r2.ret.target === false && r2.ret.lock < 0.05 && r2.ret.lockKind === -1) relOk = true
+    }
+    check('reticle: moving onto empty space releases the lock (target false, lock → 0, lockKind -1)', relOk, show(relDetail))
+
+    // hold still: fire kick (fired pulses on SHOT) + idle breathing (still > 1.5 s)
+    const hold = await holdAndSample(page, empty, 4200)
+    check('reticle: fire kick — `fired` turns true within the held window (auto-fire SHOT pulses it for 120 ms)', hold.hits >= 1 && hold.samples >= 5, `${hold.hits}/${hold.samples} samples true in ${hold.total} ms`)
+    check('reticle: idle breathing — `idle` is false right after the move and true after holding still ≥ 1.5 s', !!hold.first && hold.first.idle === false && hold.idleSeen === true, `idle after ${hold.idleAt} ms`)
+
+    // HUD cluster over the canvas hides the reticle and shows the OS cursor
+    await settleLevelup(page)
+    await moveCanvas(page, 640, 420)
+    await sleep(110)
+    const visBeforeHud = (await reticleOf(page)).visible
+    await page.mouse.move(220, 38) // over #hud-vitals (DOM above the canvas)
+    await sleep(120)
+    ret = await reticleOf(page)
+    const hudCur = await page.evaluate(() => {
+      const el = document.elementFromPoint(220, 38)
+      return { hud: getComputedStyle(document.getElementById('hud-vitals')).cursor, hitsHud: !!(el && el.closest('#hud')) }
+    })
+    check('reticle: over a HUD cluster it hides (pointer leaves the canvas) and the OS cursor is back there', visBeforeHud === true && ret.visible === false && hudCur.hud !== 'none' && hudCur.hitsHud === true, show({ before: visBeforeHud, over: ret.visible, hudCursor: hudCur.hud }))
+    await moveCanvas(page, 640, 420)
+    await sleep(120)
+    check('reticle: pointer back on the canvas → visible again', (await reticleOf(page)).visible === true)
+
+    // pause overlay hides the reticle; resume shows it again after the pointer moves
+    const visBeforeP = (await reticleOf(page)).visible
+    await page.keyboard.press('p')
+    await sleep(190)
+    const pRet = await reticleOf(page)
+    const pDom = await domOf(page)
+    await page.keyboard.press('p')
+    await sleep(190)
+    const rRet = await reticleOf(page)
+    await moveCanvas(page, 660, 430)
+    await sleep(150)
+    const aRet = await reticleOf(page)
+    check('reticle: pause hides it while the pause overlay is up (paused, visible false)', visBeforeP === true && pDom.paused === true && pDom.overlays.pause === true && pRet.visible === false, show({ before: visBeforeP, paused: pRet.visible }))
+    check('reticle: after resume it stays hidden until the pointer moves, then visible again at (660, 430) ±2', rRet.visible === false && aRet.visible === true && Math.abs(aRet.x - 660) <= 2 && Math.abs(aRet.y - 430) <= 2, show({ resumed: rRet.visible, moved: aRet.visible }))
     checkClean('?dev=combat', pg.diag)
     await pg.context.close()
   }
@@ -1414,19 +1644,25 @@ try {
     })
     const lowB64 = patchSnapshot(base64, { hull: 23, shield: 0 })
     await seedInto(page, JSON.stringify({ b64: lowB64 }))
-    await sleep(220)
-    b = await both(page)
+    // shield is 0 only for the first ~1 s after load (regen resumes), so put the
+    // pointer on the canvas at once and sample state + reticle together
+    await moveCanvas(page, 640, 420)
+    await sleep(90)
+    const lowSnap = await page.evaluate(() => ({ s: window.__voidlance.getState(), d: window.__voidlance.dom(), r: window.__voidlance.adapter.read(), ret: window.VoidLanceScene.info().reticle }))
+    b = { s: lowSnap.s, d: lowSnap.d, r: lowSnap.r }
     s = b.s
     d = b.d
     check('low-hull save loads: hull 23 / 80 (28.8 % < 30 %), shield 0', s.mode === 1 && s.player.hull === 23 && s.player.hullMax === 80 && s.player.shield === 0, show({ hull: s.player.hull, shield: s.player.shield }))
     check('HUD low-hull + no-shield classes and bar widths (28.8%, 0%)', d.vitals.lowHull === true && d.vitals.noShield === true && d.vitals.hullNum === '23' && d.vitals.hullFill === pctOf(23 / 80) && d.vitals.shieldNum === '0' && d.vitals.shieldFill === '0%' && /low-hull/.test(d.vitals.cls) && /no-shield/.test(d.vitals.cls), show({ cls: d.vitals.cls, fill: d.vitals.hullFill }))
+    check('reticle: shield offline (shield 0) → shieldDown true while it stays visible under the pointer', lowSnap.s.player.shield === 0 && lowSnap.ret.shieldDown === true && lowSnap.ret.visible === true && Math.abs(lowSnap.ret.x - 640) <= 2 && Math.abs(lowSnap.ret.y - 420) <= 2, show({ shield: lowSnap.s.player.shield, ret: lowSnap.ret }))
     const regen = await waitFor(page, (vl) => {
       const st = vl.getState()
       return !!(st && st.mode === 1 && st.player.shield > 0 && !vl.dom().vitals.noShield)
     }, 6000, 'shield regen clears no-shield').catch(() => -1)
     const dReg = await domOf(page)
     const sReg = await snapOf(page)
-    check('shield regenerates after the 2.4 s delay and clears no-shield', regen >= 0 && sReg.player.shield > 0 && dReg.vitals.noShield === false && dReg.vitals.shieldFill !== '0%', `after ${regen} ms, shield=${sReg.player.shield}`)
+    const regRet = await page.evaluate(() => ({ st: window.VoidLanceAdapter.read(), ret: window.VoidLanceScene.info().reticle }))
+    check('shield regenerates after the 2.4 s delay and clears no-shield (reticle shieldDown follows the shield)', regen >= 0 && sReg.player.shield > 0 && dReg.vitals.noShield === false && dReg.vitals.shieldFill !== '0%' && regRet.ret.shieldDown === (regRet.st.player.shield <= 0), `after ${regen} ms, shield=${sReg.player.shield}, shieldDown=${regRet.ret.shieldDown}`)
 
     // bad envelopes are rejected and boot fresh without errors
     const bads = [

@@ -431,7 +431,7 @@ contract's `State` shape (`CONTRACT.md` §4):
   `dom()`, `rects()`, `sceneInfo()`, `audioEvents()`, `audioState()`,
   `envelope()`, `persist()`, `paused()`, `setPaused(v)`, `clock()`, `packAim()`,
   `lastInput()`.
-- **`verify_ui.mjs`** (234 checks, headless Chromium via the cached Playwright
+- **`verify_ui.mjs`** (247 checks, headless Chromium via the cached Playwright
   loader + `python3 -m http.server`): kit inventory derived from
   `assets/manifest.json` + directory listings (exactly 21 craftpix ships +
   66 lasers on disk; the 13 removed missile/misc/stars/old-`ship_*` paths 404;
@@ -444,10 +444,20 @@ contract's `State` shape (`CONTRACT.md` §4):
   t4 victory), audio (18 hooks, throttle, mute, persistence), live play
   (start/HUD, aim-frame thrust for WASD/arrows in both aim directions + i8
   packing bytes + normalised diagonal + dash along the thrust vector, mouse
-  aim + kills/pause freeze/abandon/retry/title), title shop (meta buy, ship
+  aim + kills/pause freeze/abandon/retry/title), reticle & cursor (§6.6, on
+  `?dev=combat` unless noted: `info().reticle` visible + x/y tracking ±2 px on
+  clear canvas points, computed cursor `none` on the canvas in mode 1 vs OS
+  cursor on `?dev=title` and over the HUD clusters, live-enemy hover lock
+  `target`/`lock > 0.8`/`lockKind` matched against the enemy under the pointer's
+  world position, lock release on empty space, fire kick `fired` sampled over
+  auto-fire, `idle` after 1.5 s still, `shieldDown` true + visible on the
+  low-hull/no-shield save and false with shield online, pause overlay hides it
+  and it returns after resume + pointer move), title shop (meta buy, ship
   unlock/select, launch with selected ship, reload), `?dev=levelup` (click,
   keyboard, reroll key + button), `?dev=title|combat|boss|dead|victory`,
   autosave + mid-run reload + low-hull classes + bad envelopes, missing-wasm
-  message, mobile 390×844 compact, reduced motion. Screenshots written to
-  `web/screenshots/`: `dev-title.png`, `dev-combat.png`, `dev-levelup.png`,
-  `dev-boss.png`, `dev-dead.png`, `dev-victory.png`, `mobile.png`.
+  message, mobile 390×844 compact, reduced motion. Dash measurements poll for
+  the dash start and re-measure a short window after the cooldown, so headless
+  frame jitter cannot flake them. Screenshots written to `web/screenshots/`:
+  `dev-title.png`, `dev-combat.png`, `dev-levelup.png`, `dev-boss.png`,
+  `dev-dead.png`, `dev-victory.png`, `mobile.png`.

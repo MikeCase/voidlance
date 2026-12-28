@@ -143,6 +143,12 @@ p, h1, h2, dl, dd, dt { margin: 0; }
   display: block;
   background: #020609;
 }
+/* While a run is live the canvas draws its own reticle under the pointer, so
+ * the OS cursor is hidden on the canvas only. Everything layered above it —
+ * the overlays (title mode 0, level-up 2, dead 3, victory 4, and the pause
+ * overlay which sits on top of the canvas in mode 1), the HUD clusters and the
+ * sound button — is a separate element and keeps the normal cursor. */
+#stage[data-mode="1"] #game-canvas { cursor: none; }
 
 /* glass: faint scanlines + corner vignette, sits above the canvas and under
  * every piece of UI so text never picks up the pattern. */
