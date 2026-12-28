@@ -233,35 +233,81 @@ timers (spawn/lull/dash/i-frame) reset, event queue cleared, and if the boss
 flag is set the boss entity is respawned on the arena edge with the saved HP.
 `elapsed_ms` is ignored (no offline progress).
 
-## Bot battery (measured 2026-12-27, `blood test --show-output -k battery`)
+## Bot battery (measured 2026-12-28, `blood test --show-output -k battery`)
 
 Bots drive real `tick`s through `apply_aim_packed` and the real offer
-commands at 16 ms input steps. Kiter: aims the nearest enemy, flees enemies
-within 220 px + radius and enemy bullets (130 px, 6-tick lead), stays off the
-walls, pulls gently to center, dashes when an enemy is within 95 px or a bullet
-within 46 px and dash is ready; upgrade priority Twin 100, Rapid 95, Pierce 80,
-Missile 75, Spread 70, Shield 62, Rear 55, Hull 52, Thruster 46, Tractor 30,
-and rerolls a set whose best offer scores < 70 while rerolls last.
+commands at 16 ms input steps.
 
-| bot | seed | result | time | sector | level | kills |
-|---|---|---|---|---|---|---|
-| idle | 101 | dead | 26.8 s | 1 | 3 | 19 |
-| idle | 202 | dead | 28.7 s | 1 | 3 | 20 |
-| idle | 303 | dead | 28.8 s | 1 | 3 | 20 |
-| naive | 101 | dead | 57.1 s | 1 | 5 | 58 |
-| naive | 202 | dead | 77.6 s | 1 | 6 | 103 |
-| naive | 303 | dead | 63.4 s | 1 | 5 | 68 |
-| kiter | 101 | **victory** | 303.3 s (5.06 min) | 3 | 15 | 754 |
-| kiter | 202 | **victory** | 292.9 s (4.88 min) | 3 | 13 | 778 |
-| kiter | 303 | **victory** | 298.1 s (4.97 min) | 3 | 14 | 762 |
-| kiter | 404 | **victory** | 302.1 s (5.03 min) | 3 | 13 | 769 |
-| kiter | 505 | **victory** | 292.9 s (4.88 min) | 3 | 12 | 786 |
+- **idle**: no input at all.
+- **naive**: walks straight at the nearest enemy and shoots; no dash, first offer.
+- **kiter** (perfect reference): aims the nearest enemy, flees enemies within
+  220 px + radius and enemy bullets (130 px, 6-tick lead) every tick, stays off
+  the walls, pulls gently to center, dashes when an enemy is within 95 px or a
+  bullet within 46 px and dash is ready; upgrade priority Twin 100, Rapid 95,
+  Pierce 80, Missile 75, Spread 70, Shield 62, Rear 55, Hull 52, Thruster 46,
+  Tractor 30, rerolls a set whose best offer scores < 70 while rerolls last.
+- **human** (middle-skill calibration, see the model below): imperfect.
+
+| bot | seed | result | time | sector | level | kills | credits | hull |
+|---|---|---|---|---|---|---|---|---|
+| idle | 101 | dead | 26.8 s | 1 | 3 | 19 | — | 0 |
+| idle | 202 | dead | 28.7 s | 1 | 3 | 20 | — | 0 |
+| idle | 303 | dead | 28.8 s | 1 | 3 | 20 | — | 0 |
+| naive | 101 | dead | 57.1 s | 1 | 5 | 58 | — | 0 |
+| naive | 202 | dead | 77.6 s | 1 | 6 | 103 | — | 0 |
+| naive | 303 | dead | 63.4 s | 1 | 5 | 68 | — | 0 |
+| kiter | 101 | **victory** | 303.3 s (5.06 min) | 3 | 15 | 754 | 3668 | 80 |
+| kiter | 202 | **victory** | 292.9 s (4.88 min) | 3 | 13 | 778 | 3780 | 80 |
+| kiter | 303 | **victory** | 298.1 s (4.97 min) | 3 | 14 | 762 | 3644 | 75 |
+| kiter | 404 | **victory** | 302.1 s (5.03 min) | 3 | 13 | 769 | 3608 | 80 |
+| kiter | 505 | **victory** | 292.9 s (4.88 min) | 3 | 12 | 786 | 3730 | 80 |
+| human | 101 | **victory** | 327.4 s (5.46 min) | 3 | 17 | 719 | 3516 | 45 |
+| human | 202 | dead | 307.2 s (5.12 min) | 3 | 13 | 410 | 1785 | 0 |
+| human | 303 | dead | 278.7 s (4.65 min) | 3 | 15 | 517 | 2181 | 0 |
+| human | 404 | dead | 323.2 s (5.39 min) | 3 | 17 | 749 | 3213 | 0 |
+| human | 505 | dead | 194.2 s (3.24 min) | 2 | 12 | 323 | 1267 | 0 |
+
+### Human-ish bot model (`BOT_HUMAN`)
+
+Competent-but-imperfect player; tuned over the five battery seeds. All bot
+randomness comes from its own local splitmix64 state seeded from the run seed
+(`rng_mix((seed << 32) ^ 0xC0FFEE1234567)`), never from the sim PRNG.
+
+| dimension | parameter | value |
+|---|---|---|
+| reaction lag | decision refresh (aim, move, dash held in between, enemy positions read only at refresh) | every 11–15 ticks = **176–240 ms** (hold 10–14 ticks, +0..4 jitter) |
+| flinch | early re-refresh when an enemy is within 34 px or a bullet arrives in ≤ 3 ticks | 32 px bullet radius, 34 px enemy margin |
+| aim error | held aim rotated by uniform random error per refresh | **±9°** (Q10 cos/sin table, no lead) |
+| kiting radius | enemies (centre-to-centre incl. radius) / bullets (lead 5 ticks) | 220 px (+radius) / 130 px |
+| kiting error | flee vector rotated by random angle per refresh | **±40°** (steps of 5°) |
+| aim/move noise | uniform force added per axis per refresh | **±1500** (vs 600 button threshold) |
+| dash | on refresh when enemy ≤ 85 px or bullet ≤ 50 px (lead 8 ticks) and dash ready | **85 %** attempt, 15 % stumble/delay to next refresh |
+| wall avoidance / centre pull | same walls as kiter, weaker centre pull (÷12 vs ÷8) | — |
+| upgrades | weighted random pick: Twin 100, Rapid 81, Spread 64, Missile 56, Shield 42, Rear 36, Hull 30, **Pierce 20** (underrated), Thruster 16, Tractor 9 | reroll only a weak set (best < 37) and only 50 % of the time |
+
+Outcome: **1 win / 5** (seed 101, hull 45, 327.4 s — slower than every kiter
+win and 30+ hull lower), 4 deaths all in sectors 2–3 (three deep in sector 3
+at 279–323 s, one in sector 2 at 194 s), never a sector-1 death, every run
+longer than the naive bot. That reads like a competent middle-skill player:
+the imperfect aim, sparse upgrade picks and 15 % dash stumbles almost always
+cost the run late in sector 3, while the flinch and 176–240 ms reaction keep
+it comfortably past sector 1. Implication for difficulty: a solid human who
+tracks threats continuously (no lag) should clear the run with moderate hull
+to spare; the current tuning is fair rather than brutal, and the gap between
+kiter (75–80 hull) and human (45 or dead) is mostly the aim error + upgrade
+picks, not raw damage.
 
 Assertions in `src/voidlance_tests.blood` (`test "battery"`):
 - idle: dead on all 3 seeds, ≤ 60 s.
 - naive: dead (never victory) on all 3 seeds, < 240 s.
 - kiter: victory on ≥ 3 seeds (checked on 5: 101, 202, 303, 404, 505), each
   240–480 s (4–8 min), sector 3 reached, level ≥ 10 (target band ~12–20).
+- human (all 5 seeds): never dies in sector 1 (`max_sector >= 2`), every run
+  > 90 s and longer than the naive max, wins ≥ 1 and `< kiter_wins`, at least
+  one death, every win's final hull < 70 (kiter finishes at 75–80), fastest
+  win > kiter's slowest win (292.9–303.3 s → human 327.4 s).
+- human determinism: seed 101 is re-run from a fresh state and must reproduce
+  the identical `BotResult` and byte-identical snapshot.
 
 The ABI-level test in `src/frame_tests.blood` also drives a full kiter run
 through `game_step` (events drained every step) and asserts victory, those
@@ -298,9 +344,9 @@ event types and bank consistency.
   resets the director timers to first-spawn defaults; the boss is respawned.
 - `game_events` overflow drops newest events silently (cap 64, contract).
 - No offline progress; `elapsed_ms` is accepted and ignored.
-- Tuning: kiter never drops below ~75 hull on these seeds, so the touch
-  difficulty comes from the bot's perfect dodging; human difficulty may want a
-  second battery (e.g. no-dash or slower-reaction bot) if it needs tightening.
+- Tuning: the human-ish bot (1 win / 5, rest dying in sectors 2–3, win at
+  hull 45) is the middle-skill calibration anchor; it is deterministic, so any
+  retune of numbers should re-check its outcome band in the battery.
 - Analog move: the core only consumes a world-space analog vector; the
   aim-relative mapping (local stick -> world vector) lives in the wiring lane
   and is exercised by the `aim_relative_a` tests in both test files plus

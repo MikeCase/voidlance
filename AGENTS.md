@@ -46,7 +46,8 @@ back to it. Serve the page over HTTP, not `file://`.
     layout/round-trip/rejects, entities, events, ABI determinism, meta/ship
     flow).
   - `voidlance_tests.blood` — 13 unit tests (incl. analog move extension) + the
-    `battery` test (idle, naive, kiter bots; prints per-run lines and a summary).
+    `battery` test (idle, naive, kiter and human-ish bots; prints per-run lines
+    and a summary).
 - `web/` — `voidlance.wasm` (Lane A); `index.html`, `style.css`, `content.js`,
   `scene.js`, `fonts/` (Lane C); `game.js`, `wasm_adapter.js`, `audio.js`,
   `verify_ui.mjs` (Lane D); `assets/` (Lane B). `web/README.md` = ABI reference.
@@ -79,11 +80,18 @@ in `verify_wasm.mjs` (`UPGRADE_MAX`, `META_MAX`, `META_COSTS`, `SHIPS`,
 
 **Tuning invariants (bot battery):** the `battery` test asserts idle dies ≤ 60 s,
 naive dies before victory, and kiter wins on ≥ 3 seeds (checked on 5: 101, 202,
-303, 404, 505) in 240–480 s with level ≥ 10. Current numbers: waves
-75/85/95 s, boss HP 1400/3000/5000, spawn interval 1100→380 ms, xp curve
-`12 + 8(l-1) + 2(l-1)²`. Any retune must keep the battery green, the
-`frame_tests` ABI kiter run winning, and `DESIGN.md` + `web/README.md` tables
-in sync.
+303, 404, 505) in 240–480 s with level ≥ 10. The **human-ish bot** (own local
+PRNG seeded from the run seed; 176–240 ms reaction lag with short-range flinch,
+±9° aim error, ±40° flee rotation + ±1500 noise, 85 % dash attempt, weighted
+flawed upgrade picks — parameters in `DESIGN.md`) is the middle-skill anchor:
+never dies in sector 1, every run > 90 s and longer than naive, wins ≥ 1 but
+< kiter's 5/5, at least one death, wins at hull < 70 and slower than the
+kiter's slowest win, and seed 101 re-runs byte-identically. Measured: 1 win /
+5 (seed 101, hull 45, 327.4 s), deaths in sectors 2–3.
+Current numbers: waves 75/85/95 s, boss HP 1400/3000/5000, spawn interval
+1100→380 ms, xp curve `12 + 8(l-1) + 2(l-1)²`. Any retune must keep the
+battery green, the `frame_tests` ABI kiter run winning, and `DESIGN.md` +
+`web/README.md` tables in sync.
 
 **Gameplay semantics to keep:** shield absorbs first then hull; 650 ms
 i-frames after any hit; shield regen after 2400 ms without damage at

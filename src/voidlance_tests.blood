@@ -9,6 +9,7 @@ namespace voidlance
 pub const BOT_IDLE: u32 = 0
 pub const BOT_NAIVE: u32 = 1
 pub const BOT_KITER: u32 = 2
+pub const BOT_HUMAN: u32 = 3
 
 @derive(Copy, Eq)
 pub struct BotResult {
@@ -313,23 +314,321 @@ priv fn naive_input(s: State) -> (u32, i32, i32) {
     (buttons, adx, ady)
 }
 
+// ---------------------------------------------------------------------------
+// Human-ish bot (BOT_HUMAN): competent but imperfect player model.
+//
+// - Perception/reaction lag: decisions (aim, move, dash) are refreshed only
+//   every 11..15 ticks (176-240 ms) and held in between; enemy positions are
+//   read only at the refresh (no per-tick tracking). A short-range flinch
+//   re-refreshes early when an enemy is within 34 px or a bullet arrives
+//   within ~3 ticks (so it is not helpless at point blank).
+// - Aim error: +/-9 degrees on the held aim, re-rolled per refresh.
+// - Imperfect kiting: flee vector from enemies within 220 px (+radius) and
+//   bullets within 130 px (5-tick lead), rotated by a random +/-40 deg, plus
+//   +/-1500 force noise per axis; wall avoidance and a weak centre pull.
+// - Dash: on a refresh, if an enemy is within 85 px or a bullet within 50 px
+//   (8-tick lead) and the dash is ready, 85% chance to dash away (15% stumble
+//   / delay until the next refresh).
+// - Upgrades: weighted random pick over a flawed priority list scored
+//   Twin 100, Rapid 81, Spread 64, Missile 56, Shield 42, Rear 36, Hull 30,
+//   Pierce 20 (underrated), Thruster 16, Tractor 9; rerolls only a weak set
+//   (best < 37) and only half the time.
+// Randomness comes from the bot's own local splitmix64 state seeded from the
+// run seed; the simulation PRNG (`State.rng`) is never touched.
+// ---------------------------------------------------------------------------
+
+pub const HUMAN_REFRESH_BASE_TICKS: u32 = 10  // hold 10..14 ticks -> refresh every 11..15 ticks (176..240 ms)
+pub const HUMAN_REFRESH_JITTER: u32 = 5
+pub const HUMAN_AIM_ERR_MAX_DEG: i32 = 9
+pub const HUMAN_FLEE_RADIUS_PX: i32 = 220
+pub const HUMAN_BULLET_RADIUS_PX: i32 = 130
+pub const HUMAN_BULLET_LEAD_TICKS: i32 = 5
+pub const HUMAN_FLEE_JITTER_STEPS: u32 = 8   // +/-8 * 5 deg = +/-40 deg rotation of the flee vector
+pub const HUMAN_NOISE_HALF: i32 = 500        // +/-500 * 3 = +/-1500 force noise per axis
+pub const HUMAN_DASH_ENEMY_PX: i32 = 85
+pub const HUMAN_DASH_BULLET_PX: i32 = 50
+pub const HUMAN_DASH_CHANCE_PCT: u32 = 85
+
+/// Q10 (cos, sin) for aim error -14..+14 degrees, step 1 (index = deg + 14).
+pub const HUMAN_AIM_COS: [i32; 29] = [994, 998, 1002, 1005, 1008, 1011, 1014, 1016, 1018, 1020, 1022, 1023, 1023, 1024, 1024, 1024, 1023, 1023, 1022, 1020, 1018, 1016, 1014, 1011, 1008, 1005, 1002, 998, 994]
+pub const HUMAN_AIM_SIN: [i32; 29] = [-248, -230, -213, -195, -178, -160, -143, -125, -107, -89, -71, -54, -36, -18, 0, 18, 36, 54, 71, 89, 107, 125, 143, 160, 178, 195, 213, 230, 248]
+
+/// Q10 (cos, sin) for flee-vector rotation -60..+60 degrees, step 5 (index = deg/5 + 12).
+pub const HUMAN_ROT_COS: [i32; 25] = [512, 587, 658, 724, 784, 839, 887, 928, 962, 989, 1008, 1020, 1024, 1020, 1008, 989, 962, 928, 887, 839, 784, 724, 658, 587, 512]
+pub const HUMAN_ROT_SIN: [i32; 25] = [-887, -839, -784, -724, -658, -587, -512, -433, -350, -265, -178, -89, 0, 89, 178, 265, 350, 433, 512, 587, 658, 724, 784, 839, 887]
+
+@derive(Copy, Eq)
+pub struct HumanBot {
+    pub rng: u64
+    pub refresh_left: u32
+    pub buttons: u32
+    pub aim_dx: i32
+    pub aim_dy: i32
+}
+
+pub fn human_init(seed: u32) -> HumanBot {
+    let r0 = rng_mix((seed.to_u64() << 32) ^ 0xC0FFEE1234567u64)
+    let r = if r0 == 0 { 0x9E3779B97F4A7C15u64 } else { r0 }
+    HumanBot { rng: r, refresh_left: 0, buttons: 0, aim_dx: 0, aim_dy: 0 }
+}
+
+priv fn human_next(mut hb: HumanBot) -> u32 {
+    let v = rng_mix(hb.rng)
+    hb.rng = v
+    (v >> 32).to_u32()
+}
+
+priv fn human_range(mut hb: HumanBot, n: u32) -> u32 {
+    if n == 0 { return 0 }
+    ((human_next(mut hb).to_u64() * n.to_u64()) >> 32).to_u32()
+}
+
+/// Weighted but flawed upgrade preference: decent order, except Pierce (id 2)
+/// is underrated and Tractor/Rear sit low.
+pub fn human_weight(id: u32) -> i32 {
+    match id {
+        0 => 100,
+        3 => 81,
+        1 => 64,
+        4 => 56,
+        6 => 42,
+        5 => 36,
+        7 => 30,
+        2 => 20,
+        8 => 16,
+        _ => 9,
+    }
+}
+
+/// Takes a fresh decision snapshot from the current state (called on refresh).
+priv fn human_refresh(mut hb: HumanBot, s: State) {
+    let ni = nearest_idx(s)
+    // Aim with error: nearest enemy position as of this refresh, rotated by
+    // a random error in [-12, +12] degrees.
+    if ni >= 0 {
+        let e = s.enemies[ni.to_u64()]
+        let dx = (e.x - s.px).to_i64()
+        let dy = (e.y - s.py).to_i64()
+        let ai = human_range(mut hb, (HUMAN_AIM_ERR_MAX_DEG * 2 + 1).to_u32()).to_i32() - HUMAN_AIM_ERR_MAX_DEG
+        let idx = (ai + 14).to_u64()
+        let c = HUMAN_AIM_COS[idx]
+        let sn = HUMAN_AIM_SIN[idx]
+        let rx = (dx * c.to_i64() - dy * sn.to_i64()) / 1024
+        let ry = (dx * sn.to_i64() + dy * c.to_i64()) / 1024
+        hb.aim_dx = rx.to_i32()
+        hb.aim_dy = ry.to_i32()
+    }
+    let fx: i64 = 0
+    let fy: i64 = 0
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 {
+            let dx = (s.px - e.x).to_i64()
+            let dy = (s.py - e.y).to_i64()
+            let d2 = dx * dx + dy * dy
+            let r = (enemy_radius_px(e.kind.to_u32()) * SUB + HUMAN_FLEE_RADIUS_PX * SUB).to_i64()
+            if d2 < r * r {
+                let d = isqrt_u64(d2.to_u64()).to_i64()
+                let w = (r - d) * 4096 / (d + 3 * SUB.to_i64())
+                if d > 0 {
+                    fx += dx * w / d
+                    fy += dy * w / d
+                }
+            }
+        }
+    }
+    for i in 0..MAX_EBULLETS {
+        let b = s.ebullets[i.to_u64()]
+        if b.alive != 0 {
+            let bx = (b.x + b.vx * HUMAN_BULLET_LEAD_TICKS).to_i64()
+            let by = (b.y + b.vy * HUMAN_BULLET_LEAD_TICKS).to_i64()
+            let dx = s.px.to_i64() - bx
+            let dy = s.py.to_i64() - by
+            let d2 = dx * dx + dy * dy
+            let r = HUMAN_BULLET_RADIUS_PX.to_i64() * SUB.to_i64()
+            if d2 < r * r {
+                let d = isqrt_u64(d2.to_u64()).to_i64()
+                let w = (r - d) * 6000 / (d + 2 * SUB.to_i64())
+                if d > 0 {
+                    fx += dx * w / d
+                    fy += dy * w / d
+                }
+            }
+        }
+    }
+    // Rotate the flee vector by a random +/-50 deg: sometimes strafes sideways
+    // instead of running straight away.
+    let di = human_range(mut hb, HUMAN_FLEE_JITTER_STEPS * 2 + 1).to_i32() - HUMAN_FLEE_JITTER_STEPS.to_i32()
+    let ridx = (di + 12).to_u64()
+    let rc = HUMAN_ROT_COS[ridx].to_i64()
+    let rs = HUMAN_ROT_SIN[ridx].to_i64()
+    let rfx = (fx * rc - fy * rs) / 1024
+    let rfy = (fx * rs + fy * rc) / 1024
+    let nfx = rfx + (human_range(mut hb, (HUMAN_NOISE_HALF * 2 + 1).to_u32()).to_i64() - HUMAN_NOISE_HALF.to_i64()) * 3
+    let nfy = rfy + (human_range(mut hb, (HUMAN_NOISE_HALF * 2 + 1).to_u32()).to_i64() - HUMAN_NOISE_HALF.to_i64()) * 3
+    let fx2 = nfx
+    let fy2 = nfy
+    let edge = 220 * SUB
+    if s.px < edge { fx2 += ((edge - s.px) * 40).to_i64() }
+    if s.px > WORLD_W - edge { fx2 -= ((s.px - (WORLD_W - edge)) * 40).to_i64() }
+    if s.py < edge { fy2 += ((edge - s.py) * 40).to_i64() }
+    if s.py > WORLD_H - edge { fy2 -= ((s.py - (WORLD_H - edge)) * 40).to_i64() }
+    fx2 += ((WORLD_W / 2 - s.px).to_i64()) / 12
+    fy2 += ((WORLD_H / 2 - s.py).to_i64()) / 12
+    let thresh: i64 = 600
+    let buttons: u32 = 0
+    if fx2 > thresh { buttons |= BTN_RIGHT }
+    if fx2 < -thresh { buttons |= BTN_LEFT }
+    if fy2 > thresh { buttons |= BTN_DOWN }
+    if fy2 < -thresh { buttons |= BTN_UP }
+    // Dash decision: only on a refresh, and it can stumble (25% skip).
+    let danger = false
+    if ni >= 0 {
+        let e = s.enemies[ni.to_u64()]
+        danger = dist2(e.x, e.y, s.px, s.py) < (HUMAN_DASH_ENEMY_PX.to_i64() * SUB.to_i64()) * (HUMAN_DASH_ENEMY_PX.to_i64() * SUB.to_i64())
+    }
+    if !danger {
+        for i in 0..MAX_EBULLETS {
+            let b = s.ebullets[i.to_u64()]
+            if b.alive != 0 {
+                let bx = (b.x + b.vx * 8).to_i64()
+                let by = (b.y + b.vy * 8).to_i64()
+                let dx = s.px.to_i64() - bx
+                let dy = s.py.to_i64() - by
+                let r = HUMAN_DASH_BULLET_PX.to_i64() * SUB.to_i64()
+                if dx * dx + dy * dy < r * r { danger = true }
+            }
+        }
+    }
+    if danger && s.dash_cd_ms == 0 && s.dash_timer_ms == 0 {
+        if human_range(mut hb, 100u32) < HUMAN_DASH_CHANCE_PCT {
+            let b2 = buttons
+            if b2 == 0 && ni >= 0 {
+                let e = s.enemies[ni.to_u64()]
+                let ax = s.px - e.x
+                let ay = s.py - e.y
+                if ax > 0 { b2 |= BTN_RIGHT } else if ax < 0 { b2 |= BTN_LEFT }
+                if ay > 0 { b2 |= BTN_DOWN } else if ay < 0 { b2 |= BTN_UP }
+            }
+            hb.buttons = b2 | BTN_DASH
+        } else {
+            hb.buttons = buttons
+        }
+    } else {
+        hb.buttons = buttons
+    }
+    hb.refresh_left = HUMAN_REFRESH_BASE_TICKS + human_range(mut hb, HUMAN_REFRESH_JITTER)
+}
+
+/// Short-range flinch: true when something would hit the player within ~3
+/// ticks (an enemy almost touching, or a bullet about to arrive).
+priv fn human_immediate_danger(s: State) -> bool {
+    for i in 0..MAX_ENEMIES {
+        let e = s.enemies[i.to_u64()]
+        if e.alive != 0 {
+            let r = (enemy_radius_px(e.kind.to_u32()) * SUB + 34 * SUB).to_i64()
+            if dist2(e.x, e.y, s.px, s.py) <= r * r { return true }
+        }
+    }
+    for i in 0..MAX_EBULLETS {
+        let b = s.ebullets[i.to_u64()]
+        if b.alive != 0 {
+            let bx = (b.x + b.vx * 3).to_i64()
+            let by = (b.y + b.vy * 3).to_i64()
+            let dx = s.px.to_i64() - bx
+            let dy = s.py.to_i64() - by
+            let r = 32i64 * SUB.to_i64()
+            if dx * dx + dy * dy < r * r { return true }
+        }
+    }
+    false
+}
+
+/// Advances the human bot's hold timer; refreshes its held decision when due,
+/// or earlier when something is about to hit (a short-range flinch).
+priv fn human_update(mut hb: HumanBot, s: State) {
+    if hb.refresh_left > 4 && human_immediate_danger(s) {
+        hb.refresh_left = 0
+    }
+    if hb.refresh_left == 0 {
+        human_refresh(mut hb, s)
+    } else {
+        hb.refresh_left -= 1
+    }
+}
+
+/// Weighted upgrade pick from the human bot's own PRNG; rerolls a weak set
+/// only half of the time while rerolls remain.
+priv fn human_choose(mut s: State, mut hb: HumanBot) {
+    if s.mode != MODE_LEVEL_UP { return }
+    let best_w: i32 = 0
+    let total: i32 = 0
+    for slot in 0..OFFER_COUNT {
+        let v = s.offers[slot.to_u64()]
+        if v > 0 && v <= UPGRADE_COUNT {
+            let w = human_weight(v - 1)
+            total += w
+            if w > best_w { best_w = w }
+        }
+    }
+    if total == 0 {
+        let _ = choose_offer(mut s, 0)
+        return
+    }
+    if best_w < 37 && s.rerolls > 0 {
+        if human_range(mut hb, 2u32) == 0 {
+            if reroll_offers(mut s) { return }
+        }
+    }
+    let roll = human_range(mut hb, total.to_u32()).to_i32()
+    let acc: i32 = 0
+    let pick: u32 = 0
+    let found = false
+    for slot in 0..OFFER_COUNT {
+        let v = s.offers[slot.to_u64()]
+        if v > 0 && v <= UPGRADE_COUNT {
+            acc += human_weight(v - 1)
+            if !found && roll < acc {
+                pick = slot
+                found = true
+            }
+        }
+    }
+    let _ = choose_offer(mut s, pick)
+}
+
 pub fn run_bot(mut s: State, policy: u32, max_ms: u64) -> BotResult {
     let t: u64 = 0
     let max_sector = s.sector
+    let hb = human_init(s.seed)
     while t < max_ms && s.mode != MODE_DEAD && s.mode != MODE_VICTORY {
         if s.mode == MODE_LEVEL_UP {
-            bot_choose(mut s, policy)
+            if policy == BOT_HUMAN {
+                human_choose(mut s, mut hb)
+            } else {
+                bot_choose(mut s, policy)
+            }
         } else if s.mode == MODE_RUN {
-            let (buttons, adx, ady) = match policy {
-                0 => (0u32, 0i32, 0i32),
-                1 => naive_input(s),
-                _ => kiter_input(s),
+            if policy == BOT_HUMAN {
+                human_update(mut hb, s)
+                if hb.aim_dx != 0 || hb.aim_dy != 0 {
+                    apply_aim_packed(mut s, pack_aim_px(hb.aim_dx / SUB, hb.aim_dy / SUB))
+                }
+                tick(mut s, hb.buttons)
+                hb.buttons &= ~BTN_DASH
+                if s.sector > max_sector { max_sector = s.sector }
+            } else {
+                let (buttons, adx, ady) = match policy {
+                    0 => (0u32, 0i32, 0i32),
+                    1 => naive_input(s),
+                    _ => kiter_input(s),
+                }
+                if adx != 0 || ady != 0 {
+                    apply_aim_packed(mut s, pack_aim_px(adx / SUB, ady / SUB))
+                }
+                tick(mut s, buttons)
+                if s.sector > max_sector { max_sector = s.sector }
             }
-            if adx != 0 || ady != 0 {
-                apply_aim_packed(mut s, pack_aim_px(adx / SUB, ady / SUB))
-            }
-            tick(mut s, buttons)
-            if s.sector > max_sector { max_sector = s.sector }
         }
         t += TICK_MS.to_u64()
     }
@@ -407,7 +706,66 @@ test "battery" {
         kiter_runs += 1
     }
     assert kiter_wins >= 3
-    let summary = "battery summary: idle $idle_died/3 died (max ${idle_max_t} ms) | naive $naive_died/3 died (max ${naive_max_t} ms) | kiter $kiter_wins/$kiter_runs won (${kiter_min_t}-${kiter_max_t} ms, min level $kiter_min_lvl)"
+
+    // Human-ish bot: never dies in sector 1, outlives naive, wins some and
+    // loses some in sectors 2-3, clearly slower / lower hull than the kiter.
+    let human_wins: u32 = 0
+    let human_died: u32 = 0
+    let human_runs: u32 = 0
+    let human_min_t: u64 = 0
+    let human_max_t: u64 = 0
+    let human_max_win_hull: i32 = 0
+    let human_win_min_t: u64 = 0
+    let human_sector1_deaths: u32 = 0
+    let human_short_runs: u32 = 0
+    let human_first_bytes: Vec<u8> = Vec.new<u8>()
+    let human_first_result = BotResult { mode: 0, time_ms: 0, sector: 0, max_sector: 0, level: 0, kills: 0, credits: 0, hull: 0 }
+    for seed in all_seeds {
+        let s = State.new()
+        assert start_run(mut s, 0u32, seed)
+        let r = run_bot(mut s, BOT_HUMAN, 900000u64)
+        let line = "human seed=$seed mode=${r.mode} time_ms=${r.time_ms} sector=${r.max_sector} level=${r.level} kills=${r.kills} credits=${r.credits} hull=${r.hull}"
+        let _ = dbg(line)
+        assert r.mode == MODE_DEAD || r.mode == MODE_VICTORY
+        if r.mode == MODE_VICTORY {
+            human_wins += 1
+            if r.hull > human_max_win_hull { human_max_win_hull = r.hull }
+            if human_win_min_t == 0 || r.time_ms < human_win_min_t { human_win_min_t = r.time_ms }
+        } else {
+            human_died += 1
+        }
+        if r.max_sector < 2 { human_sector1_deaths += 1 }
+        if r.time_ms <= 90000 || r.time_ms <= naive_max_t { human_short_runs += 1 }
+        if human_min_t == 0 || r.time_ms < human_min_t { human_min_t = r.time_ms }
+        if r.time_ms > human_max_t { human_max_t = r.time_ms }
+        human_runs += 1
+        if seed == 101 {
+            human_first_bytes = snap_bytes(s)
+            human_first_result = r
+        }
+    }
+    assert human_runs == kiter_runs && human_runs == 5
+    // Never dies in sector 1, and every run outlives the naive bot.
+    assert human_sector1_deaths == 0
+    assert human_short_runs == 0
+    // Middle of the pack: wins some, loses some, never the perfect 5/5.
+    assert human_wins >= 1 && human_wins < kiter_wins
+    assert human_died >= 1
+    // Winners finish with clearly less hull than the kiter's ~75+ and later
+    // than the kiter's slowest win (worse upgrades, more time dodging).
+    assert human_max_win_hull < 70
+    assert human_win_min_t > kiter_max_t
+    // Determinism: same seed + same decisions -> identical result and bytes.
+    let hs2 = State.new()
+    assert start_run(mut hs2, 0u32, 101u32)
+    let hr2 = run_bot(mut hs2, BOT_HUMAN, 900000u64)
+    assert hr2.mode == human_first_result.mode && hr2.time_ms == human_first_result.time_ms
+    assert hr2.max_sector == human_first_result.max_sector && hr2.level == human_first_result.level
+    assert hr2.kills == human_first_result.kills && hr2.credits == human_first_result.credits
+    assert hr2.hull == human_first_result.hull
+    assert snap_bytes(hs2) == human_first_bytes
+
+    let summary = "battery summary: idle $idle_died/3 died (max ${idle_max_t} ms) | naive $naive_died/3 died (max ${naive_max_t} ms) | kiter $kiter_wins/$kiter_runs won (${kiter_min_t}-${kiter_max_t} ms, min level $kiter_min_lvl) | human $human_wins/$human_runs won, $human_died died (${human_min_t}-${human_max_t} ms, wins >= ${human_win_min_t} ms, max hull on wins $human_max_win_hull)"
     let _ = dbg(summary)
 }
 
